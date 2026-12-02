@@ -1,0 +1,832 @@
+#!/usr/bin/env node
+// Claude Code per-operation timing kit: local machine vs AWS WorkSpace (or any two machines).
+// Zero dependencies. Node 18+. Runs the same on macOS, Linux and Windows.
+//
+//   node bench.mjs all --label mac          preflight + machine baseline + agent run + report
+//   node bench.mjs preflight                environment + reachability check
+//   node bench.mjs machine [--quick]        deterministic baseline (no LLM)
+//   node bench.mjs agent [--quick]          one instrumented headless Claude Code run
+//   node bench.mjs report                   (re)build results/<label>/SUMMARY.md
+//   node bench.mjs compare results/mac results/workspace
+//
+// Common flags: --label <name> (default: mac / workspace / <platform>)
+//               --model <alias> (default opus)  --effort <level> (default medium)
+//               --budget <usd> (default 25)     --run <n>  --skip-machine
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import http from 'node:http';
+import https from 'node:https';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const IS_WIN = process.platform === 'win32';
+const fwd = (p) => String(p).replace(/\\/g, '/');
+
+// ---------------------------------------------------------------- args
+const argv = process.argv.slice(2);
+const CMD = argv[0];
+const flags = {};
+const positional = [];
+for (let i = 1; i < argv.length; i++) {
+  const a = argv[i];
+  if (a.startsWith('--')) {
+    const k = a.slice(2);
+    const next = argv[i + 1];
+    if (next !== undefined && !next.startsWith('--')) { flags[k] = next; i++; } else flags[k] = true;
+  } else positional.push(a);
+}
+
+const LABEL = String(flags.label || (process.platform === 'darwin' ? 'mac' : IS_WIN ? 'workspace' : process.platform));
+const RESULTS = path.join(ROOT, 'results', LABEL);
+const WORK = path.join(ROOT, 'work');
+const NEXT_VERSION = '16.2.2';
+const REACT_TAG = 'v19.2.0';
+const REACT_URL = 'https://github.com/facebook/react.git';
+const MODEL = String(flags.model || 'opus');
+const EFFORT = String(flags.effort || 'medium');
+const BUDGET = String(flags.budget || '25');
+const NEXT_ENV = { NEXT_TELEMETRY_DISABLED: '1' };
+const CNA = `npx --yes create-next-app@${NEXT_VERSION} app --yes --ts --eslint --tailwind --app --use-npm --disable-git --skip-install`;
+const CLONE = `git -c core.longpaths=true clone --quiet --depth 1 --branch ${REACT_TAG} ${REACT_URL} react`;
+
+// ---------------------------------------------------------------- utils
+const log = (...a) => console.log(`[bench ${new Date().toTimeString().slice(0, 8)}]`, ...a);
+const mkdirp = (d) => fs.mkdirSync(d, { recursive: true });
+const writeJSON = (f, o) => { mkdirp(path.dirname(f)); fs.writeFileSync(f, JSON.stringify(o, null, 2)); };
+const readJSON = (f, dflt = null) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return dflt; } };
+const readJSONL = (f) => {
+  let txt; try { txt = fs.readFileSync(f, 'utf8'); } catch { return []; }
+  const out = [];
+  for (const l of txt.split('\n')) { if (!l.trim()) continue; try { out.push(JSON.parse(l)); } catch { /* skip torn line */ } }
+  return out;
+};
+const rmrf = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }); } catch { /* ignore */ } };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pad2 = (n) => String(n).padStart(2, '0');
+const fmtDur = (ms) => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}m${pad2(s % 60)}s`; };
+const groupBy = (arr, fn) => { const o = {}; for (const x of arr) { const k = fn(x); if (k == null) continue; (o[k] ||= []).push(x); } return o; };
+const num = (x) => typeof x === 'number' && Number.isFinite(x);
+
+function quantile(arr, q) {
+  const s = arr.filter(num).sort((a, b) => a - b);
+  if (!s.length) return null;
+  const pos = (s.length - 1) * q; const lo = Math.floor(pos); const hi = Math.ceil(pos);
+  return Math.round(s[lo] + (s[hi] - s[lo]) * (pos - lo));
+}
+const median = (a) => quantile(a, 0.5);
+function stats(arr) {
+  const a = (arr || []).filter(num);
+  return { n: a.length, median: median(a), p90: quantile(a, 0.9), total: Math.round(a.reduce((s, x) => s + x, 0)) };
+}
+
+function sh(command, { cwd = ROOT, env = {}, timeoutMs = 45 * 60 * 1000 } = {}) {
+  const t0 = performance.now();
+  const r = spawnSync(command, {
+    cwd, env: { ...process.env, ...env }, shell: true, encoding: 'utf8',
+    timeout: timeoutMs, maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  const ms = Math.round(performance.now() - t0);
+  const out = `${r.stdout || ''}${r.stderr || ''}`.trim();
+  return { ms, code: r.status ?? -1, out, tail: out.slice(-800), error: r.error?.message };
+}
+const timed = (fn) => {
+  const t0 = performance.now(); const r = fn(); const ms = Math.round(performance.now() - t0);
+  if (r && typeof r === 'object' && 'status' in r && (r.error || r.status !== 0)) throw new Error(r.error?.message || `exit ${r.status}`);
+  return ms;
+};
+
+function whichCmd(name) {
+  const r = sh(IS_WIN ? `where ${name}` : `command -v ${name}`, { timeoutMs: 20000 });
+  return r.code === 0 && r.out ? r.out.split(/\r?\n/)[0].trim() : null;
+}
+function findBash() {
+  if (!IS_WIN) return whichCmd('bash') || '/bin/bash';
+  const cands = [
+    process.env.CLAUDE_CODE_GIT_BASH_PATH,
+    'C:\\Program Files\\Git\\bin\\bash.exe',
+    'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
+    path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Git', 'bin', 'bash.exe'),
+  ].filter(Boolean);
+  for (const c of cands) if (fs.existsSync(c)) return c;
+  const git = whichCmd('git');
+  if (git) { const b = path.join(path.dirname(path.dirname(git)), 'bin', 'bash.exe'); if (fs.existsSync(b)) return b; }
+  return null;
+}
+function resolveClaude() {
+  if (!IS_WIN) return { file: 'claude', shell: false };
+  const r = sh('where claude', { timeoutMs: 20000 });
+  const lines = r.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const exe = lines.find((l) => /\.exe$/i.test(l));
+  return exe ? { file: exe, shell: false } : { file: 'claude', shell: true };
+}
+const quoteArg = (a) => (/[\s"&|<>^(),;]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
+
+function endpoints() {
+  const list = [
+    ['npm_registry', 'https://registry.npmjs.org/-/ping'],
+    ['anthropic_api', 'https://api.anthropic.com/v1/messages'],
+    ['github', 'https://github.com/'],
+  ];
+  if (process.env.CLAUDE_CODE_USE_BEDROCK) {
+    const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || 'us-east-1';
+    list.push(['bedrock_runtime', `https://bedrock-runtime.${region}.amazonaws.com/`]);
+  }
+  return list;
+}
+// Fresh connection every time (DNS + TCP + TLS + first byte), like a cold CLI request.
+function httpsTiming(url) {
+  return new Promise((resolve) => {
+    const t0 = performance.now(); let tls = null;
+    const req = https.request(url, { method: 'HEAD', agent: false, timeout: 15000, headers: { 'user-agent': 'timing-bench' } }, (res) => {
+      const ms = Math.round(performance.now() - t0); res.resume(); resolve({ ms, status: res.statusCode, tlsMs: tls });
+    });
+    req.on('socket', (s) => s.on('secureConnect', () => { tls = Math.round(performance.now() - t0); }));
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', (e) => resolve({ ms: null, error: e.message }));
+    req.end();
+  });
+}
+function httpStatus(url, timeout = 90000) {
+  return new Promise((resolve) => {
+    const req = http.get(url, { timeout }, (r) => { r.resume(); resolve(r.statusCode); });
+    req.on('error', () => resolve(null));
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+  });
+}
+function killTree(child) {
+  try {
+    if (IS_WIN) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    else process.kill(-child.pid, 'SIGKILL');
+  } catch { /* already gone */ }
+}
+function walk(dir) {
+  let files = 0; let bytes = 0; const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop(); let ents;
+    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else if (e.isFile()) { files++; try { bytes += fs.statSync(p).size; } catch { /* ignore */ } }
+    }
+  }
+  return { files, bytes };
+}
+function searchFiles(dir, needle, extRe) {
+  let hits = 0; let scanned = 0; const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop(); let ents;
+    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else if (e.isFile() && extRe.test(e.name)) { scanned++; try { if (fs.readFileSync(p, 'utf8').includes(needle)) hits++; } catch { /* ignore */ } }
+    }
+  }
+  return { hits, scanned };
+}
+
+// ---------------------------------------------------------------- preflight
+async function preflight() {
+  const cpus = os.cpus();
+  const claudePath = whichCmd('claude');
+  const bash = findBash();
+  const env = {
+    label: LABEL, at: new Date().toISOString(),
+    platform: process.platform, release: os.release(), arch: os.arch(),
+    cpuModel: cpus[0]?.model?.trim(), cpuCount: cpus.length,
+    memGB: +(os.totalmem() / 2 ** 30).toFixed(1), freeMemGB: +(os.freemem() / 2 ** 30).toFixed(1),
+    root: fwd(ROOT), rootLength: ROOT.length,
+    node: process.version, npm: sh('npm --version').out, git: sh('git --version').out,
+    claude: claudePath ? sh('claude --version').out : null, claudePath: claudePath ? fwd(claudePath) : null,
+    bash: bash ? fwd(bash) : null,
+    // presence flags only, never values
+    auth: {
+      bedrock: !!process.env.CLAUDE_CODE_USE_BEDROCK, vertex: !!process.env.CLAUDE_CODE_USE_VERTEX,
+      customBaseUrl: !!process.env.ANTHROPIC_BASE_URL, apiKeyEnv: !!process.env.ANTHROPIC_API_KEY,
+      proxy: !!(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy),
+    },
+    reach: {},
+  };
+  if (IS_WIN) {
+    const r = sh('powershell -NoProfile -Command "try { (Get-MpComputerStatus).RealTimeProtectionEnabled } catch { \'unknown\' }"', { timeoutMs: 30000 });
+    env.defenderRealtime = r.out.split(/\r?\n/).pop() || 'unknown';
+  }
+  for (const [name, url] of endpoints()) env.reach[name] = await httpsTiming(url);
+  writeJSON(path.join(RESULTS, 'env.json'), env);
+
+  const problems = []; const warnings = [];
+  if (Number(process.versions.node.split('.')[0]) < 18) problems.push(`Node ${process.version} is too old (need 18+).`);
+  if (!env.claude) problems.push('`claude` was not found on PATH.');
+  if (!/git version/.test(env.git)) problems.push('`git` was not found on PATH.');
+  if (IS_WIN && !bash) warnings.push('Git Bash not found: Claude Code will use PowerShell for shell commands, which is less comparable with the Mac.');
+  if (IS_WIN && ROOT.length > 30) warnings.push(`Kit folder path is long (${ROOT.length} chars). Move it to something short like C:\\wsbench to avoid Windows path-length errors.`);
+  for (const [k, v] of Object.entries(env.reach)) if (v.ms == null) warnings.push(`Could not reach ${k}: ${v.error}${env.auth.proxy ? ' (a proxy is configured; this check ignores it)' : ''}`);
+  if (env.freeMemGB < 2) warnings.push(`Only ${env.freeMemGB} GB RAM free.`);
+
+  console.log(`\n=== preflight: ${LABEL} ===`);
+  console.log(`${env.platform} ${env.arch} · ${env.cpuModel} ×${env.cpuCount} · ${env.memGB} GB RAM`);
+  console.log(`node ${env.node} · npm ${env.npm} · ${env.git} · Claude Code ${env.claude}`);
+  console.log(`bash: ${env.bash || 'NOT FOUND'}${IS_WIN ? ` · Defender real-time: ${env.defenderRealtime}` : ''}`);
+  console.log(`auth: ${env.auth.bedrock ? 'Amazon Bedrock' : env.auth.vertex ? 'Vertex' : env.auth.customBaseUrl ? 'custom base URL' : 'Anthropic (direct)'}${env.auth.proxy ? ' · proxy set' : ''}`);
+  console.log(`reachability: ${Object.entries(env.reach).map(([k, v]) => `${k} ${v.ms ?? 'FAIL'}ms`).join(' · ')}`);
+  for (const w of warnings) console.log(`WARN  ${w}`);
+  for (const p of problems) console.log(`ERROR ${p}`);
+  console.log(problems.length ? '\nFix the errors above before continuing.\n' : '\nPreflight OK. Make sure both machines show the SAME Claude Code version.\n');
+  return problems.length === 0;
+}
+
+// ---------------------------------------------------------------- machine baseline
+async function machine() {
+  const quick = !!flags.quick;
+  const R = (n) => (quick ? 1 : n);
+  const dir = path.join(WORK, 'machine');
+  log(`machine baseline${quick ? ' (quick)' : ''}: preparing ${fwd(dir)}`);
+  rmrf(dir); mkdirp(dir);
+  const app = path.join(dir, 'app'); const react = path.join(dir, 'react'); const cache = path.join(dir, 'npm-cache');
+  const results = { label: LABEL, at: new Date().toISOString(), quick, steps: {} };
+  const save = () => writeJSON(path.join(RESULTS, 'machine.json'), results);
+
+  const step = async (name, runs, fn, note) => {
+    const ms = []; let ok = true; let err; let extra;
+    for (let i = 0; i < runs; i++) {
+      try {
+        const r = await fn(i);
+        if (typeof r === 'number') ms.push(r);
+        else if (r && typeof r === 'object') {
+          ms.push(r.ms ?? null);
+          if (r.code !== undefined && r.code !== 0) { ok = false; err = r.tail || r.error; }
+          if (r.extra) extra = r.extra;
+        }
+      } catch (e) { ok = false; err = e.message; ms.push(null); }
+    }
+    results.steps[name] = { runs: ms, median: median(ms), ok, note, extra, error: ok ? undefined : String(err || '').slice(-500) };
+    log(`${name.padEnd(26)} ${ok ? 'ok ' : 'ERR'} median ${String(results.steps[name].median ?? '-').padStart(7)} ms   runs [${ms.join(', ')}]`);
+    if (!ok) log(`   ${String(err || '').split('\n').slice(-3).join(' | ').slice(0, 300)}`);
+    save();
+  };
+
+  const bash = findBash();
+  await step('spawn_node', R(20), () => timed(() => spawnSync(process.execPath, ['-e', '0'], { windowsHide: true })), 'bare process start: node -e 0');
+  if (bash) await step('spawn_bash', R(20), () => timed(() => spawnSync(bash, ['-c', 'echo hi'], { windowsHide: true })), 'what each Claude Bash tool call pays before doing anything');
+  await step('claude_cli_start', R(5), () => sh('claude --version'), 'Claude Code CLI cold start');
+  for (const [name, url] of endpoints()) {
+    await step(`https_${name}`, R(5), async () => { const r = await httpsTiming(url); if (r.ms == null) throw new Error(r.error); return r.ms; }, 'new connection: DNS+TCP+TLS+first byte');
+  }
+  await step('scaffold_next_app', 1, () => sh(CNA, { cwd: dir, env: NEXT_ENV }), `create-next-app@${NEXT_VERSION} (no install)`);
+  await step('npm_install_cold', 1, () => sh('npm install --no-audit --no-fund', { cwd: app, env: { npm_config_cache: cache } }), 'empty npm cache');
+  await step('npm_ci_warm', R(2), () => { rmrf(path.join(app, 'node_modules')); return sh('npm ci --no-audit --no-fund --prefer-offline', { cwd: app, env: { npm_config_cache: cache } }); }, 'warm npm cache');
+  const nm = path.join(app, 'node_modules');
+  await step('fs_walk_node_modules', R(3), () => { let w; const ms = timed(() => { w = walk(nm); }); return { ms, extra: w }; }, 'readdir+stat every file');
+  await step('fs_read_search_node_modules', R(2), () => { let s; const ms = timed(() => { s = searchFiles(nm, 'useEffect', /\.(c|m)?js$/); }); return { ms, extra: s }; }, 'read every .js file (AV-sensitive)');
+  await step('next_build_clean', R(3), () => { rmrf(path.join(app, '.next')); return sh('npx next build', { cwd: app, env: NEXT_ENV }); }, 'rm .next then next build');
+  await step('tsc_noemit', R(3), () => sh('npx tsc --noEmit', { cwd: app }));
+  await step('eslint', R(3), () => sh('npx eslint .', { cwd: app }));
+  await step('next_dev_first_200', R(2), () => devFirst200(app), 'spawn next dev -> first HTTP 200 on /');
+  await step('git_clone_react', 1, () => sh(CLONE, { cwd: dir }), `shallow clone facebook/react ${REACT_TAG}`);
+  await step('git_status_react', R(3), () => sh('git status --porcelain', { cwd: react }));
+  await step('fs_walk_react', R(2), () => { let w; const ms = timed(() => { w = walk(react); }); return { ms, extra: w }; });
+  await step('rm_node_modules', 1, () => timed(() => rmrf(nm)), 'delete node_modules');
+  results.finishedAt = new Date().toISOString();
+  save();
+  log(`machine baseline done -> ${fwd(path.join(RESULTS, 'machine.json'))}`);
+}
+
+async function devFirst200(cwd) {
+  const port = 3100 + Math.floor(Math.random() * 800);
+  const t0 = performance.now();
+  const child = spawn(`npx next dev -p ${port}`, { cwd, shell: true, detached: !IS_WIN, stdio: 'ignore', env: { ...process.env, ...NEXT_ENV }, windowsHide: true });
+  let ms = null; const deadline = Date.now() + 180000;
+  try {
+    while (Date.now() < deadline) {
+      const code = await httpStatus(`http://localhost:${port}/`);
+      if (code === 200) { ms = Math.round(performance.now() - t0); break; }
+      await sleep(200);
+    }
+  } finally { killTree(child); await sleep(1500); }
+  if (ms == null) throw new Error('next dev did not serve HTTP 200 within 180s');
+  return ms;
+}
+
+// ---------------------------------------------------------------- calibration ops
+function makeCalFixtures(dir) {
+  mkdirp(dir);
+  for (let i = 1; i <= 10; i++) {
+    const lines = [];
+    for (let l = 1; l <= 100; l++) lines.push(`line ${l} of calibration file ${i} `.padEnd(59, '.'));
+    fs.writeFileSync(path.join(dir, `read-${pad2(i)}.txt`), `${lines.join('\n')}\n`);
+  }
+  fs.writeFileSync(path.join(dir, 'edit-target.txt'), `${['# edit target', ...[27, 28, 29, 30].map((i) => `value ${i}: MARKER-${i}`)].join('\n')}\n`);
+}
+
+function calOps({ CAL, REACT, APP }) {
+  const c = fwd(CAL); const r = fwd(REACT); const a = fwd(APP);
+  const ops = [];
+  const add = (n, tool, text, match) => ops.push({ id: `CAL-${pad2(n)}`, tool, text, match });
+  for (let i = 1; i <= 10; i++) add(i, 'Read', `Read the file ${c}/read-${pad2(i)}.txt`, { tool: 'Read', fileEnds: `read-${pad2(i)}.txt` });
+  ['function useState', 'ReactSharedInternals', 'mountEffect', 'export function', 'TODO'].forEach((p, k) =>
+    add(11 + k, 'Grep', `Grep for the pattern "${p}" in path ${r}/packages with output_mode "files_with_matches" and head_limit 20`, { tool: 'Grep', pattern: p }));
+  ['**/*.test.js', '**/package.json', '**/*.d.ts', '**/index.js', '**/*.md'].forEach((p, k) =>
+    add(16 + k, 'Glob', `Glob for the pattern "${p}" in path ${r}/packages`, { tool: 'Glob', pattern: p }));
+  for (let i = 21; i <= 25; i++) add(i, 'Write', `Write the file ${c}/write-${i}.txt with exactly this content: calibration write ${i}`, { tool: 'Write', fileEnds: `write-${i}.txt` });
+  add(26, 'Read', `Read the file ${c}/edit-target.txt`, { tool: 'Read', fileEnds: 'edit-target.txt' });
+  for (let i = 27; i <= 30; i++) add(i, 'Edit', `Edit the file ${c}/edit-target.txt: replace the exact text "MARKER-${i}" with "DONE-${i}"`, { tool: 'Edit', oldIncludes: `MARKER-${i}` });
+  [
+    'echo calibration',
+    'node -e "process.exit(0)"',
+    'git --version',
+    'npm --version',
+    `ls "${r}/packages" | wc -l`,
+    `git -C "${r}" status --porcelain | wc -l`,
+    `cd "${a}" && npx tsc --version`,
+    `cd "${a}" && npx next --version`,
+    `find "${r}/packages" -name "*.js" | wc -l`,
+    `cd "${a}" && node -e "console.log(require('next/package.json').version)"`,
+  ].forEach((b, k) => { const id = `CAL-${pad2(31 + k)}`; add(31 + k, 'Bash', `Run this Bash command, with the description "${id}": ${b}`, { tool: 'Bash', descIncludes: id }); });
+  return ops;
+}
+
+function matchOp(m, h) {
+  if (h.tool !== m.tool) return false;
+  if (m.fileEnds) return !!h.file && h.file.endsWith(m.fileEnds);
+  if (m.pattern) return h.pattern === m.pattern;
+  if (m.oldIncludes) return !!h.old && h.old.includes(m.oldIncludes);
+  if (m.descIncludes) return (h.desc || '').includes(m.descIncludes) || (h.cmd || '').includes(m.descIncludes);
+  return false;
+}
+
+function renderTask({ RUN, APP, REACT, CAL, ops, quick }) {
+  let t = fs.readFileSync(path.join(ROOT, 'agent-task.md'), 'utf8');
+  if (quick) t = t.replace(/<!-- full-only -->[\s\S]*?<!-- \/full-only -->/g, '');
+  t = t.replace(/<!--[\s\S]*?-->\n?/g, '');
+  const calList = ops.map((o) => `${o.id} — ${o.text}`).join('\n');
+  const vars = { RUN: fwd(RUN), APP: fwd(APP), REACT: fwd(REACT), CAL: fwd(CAL), NEXT_VERSION, REACT_TAG, CAL_OPS: calList, CAL_COUNT: String(ops.length) };
+  return t.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] ?? `{{${k}}}`);
+}
+
+// ---------------------------------------------------------------- agent run
+function nextRunNumber() {
+  let n = 1;
+  try { for (const d of fs.readdirSync(RESULTS)) { const m = /^run-(\d+)/.exec(d); if (m) n = Math.max(n, Number(m[1]) + 1); } } catch { /* none yet */ }
+  return n;
+}
+
+async function agent() {
+  const quick = !!flags.quick;
+  const runN = flags.run ? Number(flags.run) : nextRunNumber();
+  const runName = `run-${runN}${quick ? '-quick' : ''}`;
+  const RUN = path.join(WORK, 'agent', runName); const OUT = path.join(RESULTS, runName);
+  rmrf(RUN); rmrf(OUT); mkdirp(RUN); mkdirp(OUT);
+  const APP = path.join(RUN, 'app'); const REACT = path.join(RUN, 'react'); const CAL = path.join(RUN, 'cal');
+
+  log(`agent ${runName}: prep (identical inputs on every machine) -> ${fwd(RUN)}`);
+  const prep = {};
+  prep.scaffold = sh(CNA, { cwd: RUN, env: NEXT_ENV });
+  prep.install = prep.scaffold.code === 0 ? sh('npm install --no-audit --no-fund', { cwd: APP }) : { code: -1, tail: 'skipped' };
+  prep.clone = sh(CLONE, { cwd: RUN });
+  makeCalFixtures(CAL);
+  for (const [k, v] of Object.entries(prep)) {
+    log(`prep ${k.padEnd(8)} ${v.code === 0 ? 'ok ' : 'ERR'} ${v.ms ?? '-'} ms`);
+    if (v.code !== 0) { console.log(v.tail); log('prep failed; fix the error above and re-run.'); process.exitCode = 1; return null; }
+  }
+
+  const ops = calOps({ CAL, REACT, APP });
+  writeJSON(path.join(OUT, 'cal-ops.json'), ops);
+  fs.writeFileSync(path.join(RUN, 'AGENT_TASK.md'), renderTask({ RUN, APP, REACT, CAL, ops, quick }));
+
+  const hookCmd = `node "${fwd(path.join(ROOT, 'bench.mjs'))}" hook "${fwd(OUT)}"`;
+  const hook = [{ hooks: [{ type: 'command', command: hookCmd, async: true }] }];
+  const settingsFile = path.join(OUT, 'settings.json');
+  writeJSON(settingsFile, { hooks: { PostToolUse: hook, PostToolUseFailure: hook, SubagentStart: hook, SubagentStop: hook } });
+
+  const bash = findBash();
+  const tools = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'Agent'];
+  if (IS_WIN && !bash) tools.push('PowerShell');
+  const args = [
+    '-p', 'Read the file AGENT_TASK.md in the current directory and follow it exactly.',
+    '--output-format', 'stream-json', '--verbose',
+    '--model', MODEL, '--effort', EFFORT,
+    '--settings', fwd(settingsFile),
+    '--strict-mcp-config', '--setting-sources', 'project,local', '--disable-slash-commands',
+    '--tools', tools.join(','), '--allowedTools', tools.join(','),
+    '--permission-mode', 'acceptEdits', '--max-budget-usd', BUDGET,
+  ];
+  const childEnv = {
+    ...process.env, ...NEXT_ENV,
+    CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', // no user/project CLAUDE.md on either machine
+    DISABLE_AUTOUPDATER: '1',
+    CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(3 * 3600 * 1000),
+    BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1200000',
+  };
+
+  const bin = resolveClaude();
+  log(`agent ${runName}: launching headless Claude Code (model ${MODEL}, effort ${EFFORT}, budget $${BUDGET}). This takes a while; progress every 30s.`);
+  const startedAt = Date.now();
+  const child = bin.shell
+    ? spawn([bin.file, ...args].map(quoteArg).join(' '), { cwd: RUN, env: childEnv, shell: true, windowsHide: true })
+    : spawn(bin.file, args, { cwd: RUN, env: childEnv, windowsHide: true });
+  child.stdin.end();
+  const streamOut = fs.createWriteStream(path.join(OUT, 'stream.jsonl'));
+  const errOut = fs.createWriteStream(path.join(OUT, 'stderr.txt'));
+  let buf = ''; let events = 0; let lastText = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    const t = Date.now(); buf += chunk; let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line) continue;
+      events++; streamOut.write(`${JSON.stringify({ t, line })}\n`);
+      if (line.includes('"type":"result"')) { try { lastText = JSON.parse(line).result || ''; } catch { /* ignore */ } }
+    }
+  });
+  child.stderr.on('data', (c) => errOut.write(c));
+  const hooksFile = path.join(OUT, 'hooks.jsonl');
+  const countHooks = () => { try { return fs.readFileSync(hooksFile, 'utf8').split('\n').filter(Boolean).length; } catch { return 0; } };
+  const hb = setInterval(() => log(`agent running ${fmtDur(Date.now() - startedAt)} · ${events} stream events · ${countHooks()} tool/subagent events`), 30000);
+  const exitCode = await new Promise((r) => { child.on('close', r); child.on('error', (e) => { errOut.write(String(e)); r(-1); }); });
+  const endedAt = Date.now();
+  clearInterval(hb);
+  streamOut.end(); errOut.end();
+  await sleep(4000); // let async hooks land
+  log(`agent ${runName}: claude exited (${exitCode}) after ${fmtDur(endedAt - startedAt)}. Last reply: ${String(lastText).slice(0, 80)}`);
+
+  const run = {
+    label: LABEL, runName, quick, model: MODEL, effort: EFFORT, budget: BUDGET, tools, startedAt, endedAt, wallMs: endedAt - startedAt, exitCode,
+    prep: Object.fromEntries(Object.entries(prep).map(([k, v]) => [k, { ms: v.ms, code: v.code }])),
+  };
+  if (!quick) {
+    log('sanity check (context only, not scored): build + tests in the app the agent wrote');
+    const build = sh('npm run build', { cwd: APP, env: NEXT_ENV });
+    const pkg = readJSON(path.join(APP, 'package.json'), {});
+    const test = pkg.scripts?.test ? sh('npm test', { cwd: APP }) : { code: null, ms: null };
+    const words = (f) => { try { return fs.readFileSync(f, 'utf8').split(/\s+/).filter(Boolean).length; } catch { return 0; } };
+    run.sanity = { build: { ok: build.code === 0, ms: build.ms }, test: { ok: test.code === 0, ms: test.ms }, researchWords: words(path.join(RUN, 'research.md')), auditWords: words(path.join(RUN, 'audit.md')) };
+  }
+  writeJSON(path.join(OUT, 'run.json'), run);
+  const s = reportRun(OUT);
+  if (s) console.log(`\n${s.md}\n`);
+  return OUT;
+}
+
+// ---------------------------------------------------------------- hook (called by Claude Code)
+function hookCmd() {
+  const outDir = positional[0];
+  if (!outDir) return;
+  let b = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (c) => { b += c; });
+  process.stdin.on('end', () => {
+    const ts = Date.now();
+    let j; try { j = JSON.parse(b); } catch { return; }
+    const ti = j.tool_input || {};
+    const rec = { ts, ev: j.hook_event_name, tool: j.tool_name, id: j.tool_use_id, dur: j.duration_ms, agent: j.agent_id, agentType: j.agent_type };
+    if (ti.command) rec.cmd = String(ti.command).slice(0, 400);
+    if (ti.description) rec.desc = String(ti.description).slice(0, 160);
+    if (ti.subagent_type) rec.subagentType = ti.subagent_type;
+    if (ti.file_path) rec.file = fwd(ti.file_path);
+    if (ti.pattern) rec.pattern = String(ti.pattern).slice(0, 200);
+    if (ti.path) rec.path = fwd(ti.path);
+    if (ti.url) rec.url = String(ti.url).slice(0, 200);
+    if (ti.old_string) rec.old = String(ti.old_string).slice(0, 120);
+    if (typeof ti.content === 'string') rec.inBytes = ti.content.length;
+    if (j.tool_response !== undefined) { try { rec.outBytes = JSON.stringify(j.tool_response).length; } catch { /* ignore */ } }
+    if (j.error) rec.error = String(j.error).slice(0, 200);
+    if (j.transcript_path) rec.transcript = fwd(j.transcript_path);
+    if (j.agent_transcript_path) rec.agentTranscript = fwd(j.agent_transcript_path);
+    try { fs.appendFileSync(path.join(outDir, 'hooks.jsonl'), `${JSON.stringify(rec)}\n`); } catch { /* never break the agent */ }
+  });
+}
+
+// ---------------------------------------------------------------- analysis
+function classify(cmd = '') {
+  const c = cmd.toLowerCase();
+  const rules = [
+    ['create-next-app', /create-next-app/],
+    ['npm install / ci', /\b(npm|pnpm|yarn)\s+(install|i|ci|add)\b/],
+    ['next build', /next\s+build|npm\s+run\s+build/],
+    ['next dev / start', /next\s+(dev|start)|npm\s+run\s+(dev|start)/],
+    ['tests (vitest/jest)', /vitest|jest|npm\s+(run\s+)?test\b/],
+    ['tsc', /\btsc\b/],
+    ['eslint / lint', /eslint|npm\s+run\s+lint|next\s+lint/],
+    ['git', /(^|&&|;|\||\()\s*git\s/],
+    ['npm/npx other', /\b(npx|npm)\b/],
+    ['node script', /(^|&&|;|\()\s*node\s/],
+    ['curl / http', /\b(curl|wget)\b/],
+    ['search / list (grep, find, ls, cat, wc)', /(^|&&|;|\||\()\s*(grep|rg|find|ls|cat|head|tail|wc|tree|du|sed|awk)\b/],
+    ['shell misc (echo, mkdir, cp, mv, rm, cd)', /(^|&&|;|\()\s*(echo|mkdir|cp|mv|rm|touch|cd|pwd|printf)\b/],
+  ];
+  for (const [k, re] of rules) if (re.test(c)) return k;
+  return 'other';
+}
+
+function configDir() { return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'); }
+
+function findMainTranscript(sessionId, hooks) {
+  const fromHook = hooks.find((h) => h.transcript && !h.agent)?.transcript || hooks.find((h) => h.transcript)?.transcript;
+  if (fromHook && fs.existsSync(fromHook)) return fromHook;
+  if (!sessionId) return null;
+  const proj = path.join(configDir(), 'projects');
+  try {
+    for (const d of fs.readdirSync(proj)) { const f = path.join(proj, d, `${sessionId}.jsonl`); if (fs.existsSync(f)) return f; }
+  } catch { /* none */ }
+  return null;
+}
+
+function parseTranscript(file, agentKey) {
+  const L = readJSONL(file);
+  const reqs = L.filter((l) => l.type === 'api-request');
+  const asst = L.filter((l) => l.type === 'assistant');
+  const byRef = groupBy(asst, (a) => a.requestRef);
+  const api = [];
+  for (const r of reqs) {
+    const as = byRef[r.id] || [];
+    if (!as.length) continue;
+    const t0 = Date.parse(r.timestamp); const ts = as.map((a) => Date.parse(a.timestamp)).filter(num);
+    if (!num(t0) || !ts.length) continue;
+    const end = Math.max(...ts);
+    api.push({ agent: agentKey, model: r.params?.model || as[0]?.message?.model || 'unknown', source: r.querySource, start: t0, end, dur: end - t0, firstBlock: Math.min(...ts) - t0, out: Math.max(0, ...as.map((a) => a.message?.usage?.output_tokens || 0)) });
+  }
+  const toolUse = {}; const toolRes = {};
+  for (const a of asst) for (const c of a.message?.content || []) if (c?.type === 'tool_use') toolUse[c.id] = Date.parse(a.timestamp);
+  for (const u of L.filter((l) => l.type === 'user')) {
+    const cont = u.message?.content;
+    if (Array.isArray(cont)) for (const c of cont) if (c?.type === 'tool_result') toolRes[c.tool_use_id] = Date.parse(u.timestamp);
+  }
+  api.sort((x, y) => x.start - y.start);
+  return { api, toolUse, toolRes, costState: L.filter((l) => l.type === 'cost-state').pop() };
+}
+
+function unionMs(intervals, lo, hi) {
+  const iv = intervals.map(([a, b]) => [Math.max(a, lo), Math.min(b, hi)]).filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
+  let total = 0; let cs = null; let ce = null;
+  for (const [a, b] of iv) {
+    if (cs === null) { cs = a; ce = b; } else if (a <= ce) ce = Math.max(ce, b); else { total += ce - cs; cs = a; ce = b; }
+  }
+  if (cs !== null) total += ce - cs;
+  return total;
+}
+
+function band(out) { return out < 100 ? '<100' : out < 500 ? '100-499' : out < 2000 ? '500-1999' : '2000+'; }
+
+function reportRun(OUT) {
+  const run = readJSON(path.join(OUT, 'run.json'));
+  if (!run) return null;
+  const hooks = readJSONL(path.join(OUT, 'hooks.jsonl'));
+  const stream = readJSONL(path.join(OUT, 'stream.jsonl')).map((x) => { try { return { t: x.t, e: JSON.parse(x.line) }; } catch { return null; } }).filter(Boolean);
+  const initS = stream.find((s) => s.e.type === 'system' && s.e.subtype === 'init');
+  const init = initS?.e || {};
+  const results = stream.filter((s) => s.e.type === 'result').map((s) => s.e);
+  const final = results[results.length - 1] || {};
+  const agentName = {};
+  for (const s of stream) if (s.e.subtype === 'task_started' && s.e.task_id) agentName[s.e.task_id] = String(s.e.description || s.e.subagent_type || 'subagent').toLowerCase();
+  const who = (id) => (id ? agentName[id] || 'subagent' : 'main');
+
+  // ---- tool calls (hook duration_ms = pure execution time)
+  const toolEv = hooks.filter((h) => (h.ev === 'PostToolUse' || h.ev === 'PostToolUseFailure') && h.tool);
+  const timedEv = toolEv.filter((h) => num(h.dur));
+  const nonAgent = timedEv.filter((h) => h.tool !== 'Agent' && h.tool !== 'Task');
+  const toolsS = {}; for (const [k, v] of Object.entries(groupBy(nonAgent, (h) => h.tool))) toolsS[k] = v.map((h) => h.dur);
+  const classesS = {}; for (const [k, v] of Object.entries(groupBy(nonAgent.filter((h) => h.tool === 'Bash' || h.tool === 'PowerShell'), (h) => classify(h.cmd)))) classesS[k] = v.map((h) => h.dur);
+  const failures = toolEv.filter((h) => h.ev === 'PostToolUseFailure').length;
+
+  // ---- calibration (identical ops, paired by id)
+  const ops = readJSON(path.join(OUT, 'cal-ops.json'), []);
+  const used = new Set(); const calS = {};
+  for (const op of ops) {
+    const m = nonAgent.find((h) => !used.has(h) && matchOp(op.match, h));
+    if (m) { used.add(m); calS[op.id] = [m.dur]; }
+  }
+
+  // ---- subagent spans
+  const spans = {};
+  for (const h of hooks) {
+    if (!h.agent) continue;
+    const k = who(h.agent);
+    if (h.ev === 'SubagentStart') (spans[k] ||= {}).start = h.ts;
+    if (h.ev === 'SubagentStop') (spans[k] ||= {}).end = h.ts;
+  }
+  const spanMs = Object.fromEntries(Object.entries(spans).map(([k, v]) => [k, num(v.start) && num(v.end) ? v.end - v.start : null]));
+
+  // ---- API requests + gaps from transcripts
+  const mainT = findMainTranscript(init.session_id || final.session_id, hooks);
+  const transcripts = [];
+  if (mainT) {
+    transcripts.push([mainT, 'main']);
+    const subDir = path.join(mainT.replace(/\.jsonl$/, ''), 'subagents');
+    try { for (const f of fs.readdirSync(subDir)) if (f.endsWith('.jsonl')) { const id = f.replace(/^agent-/, '').replace(/\.jsonl$/, ''); transcripts.push([path.join(subDir, f), who(id)]); } } catch { /* no subagents */ }
+  }
+  const parsed = transcripts.map(([f, k]) => parseTranscript(f, k));
+  const api = parsed.flatMap((p) => p.api);
+  const apiS = {}; const apiFirst = {}; const apiPerTok = {}; const apiBands = {};
+  for (const a of api) {
+    (apiS[a.model] ||= []).push(a.dur);
+    (apiFirst[a.model] ||= []).push(a.firstBlock);
+    if (a.out >= 100) (apiPerTok[a.model] ||= []).push(Math.round((a.dur / a.out) * 10) / 10);
+    (apiBands[`${a.model} · out ${band(a.out)}`] ||= []).push(a.dur);
+  }
+
+  const durById = Object.fromEntries(timedEv.map((h) => [h.id, h.dur]));
+  const preGap = []; const postGap = []; const toolIntervals = [];
+  for (const p of parsed) {
+    for (const [id, tRes] of Object.entries(p.toolRes)) {
+      const d = durById[id]; const tUse = p.toolUse[id];
+      if (!num(d) || !num(tRes)) continue;
+      const toolName = timedEv.find((h) => h.id === id)?.tool;
+      if (toolName === 'Agent' || toolName === 'Task') continue;
+      toolIntervals.push([tRes - d, tRes]);
+      if (num(tUse)) { const g = tRes - d - tUse; if (g >= 0 && g < 600000) preGap.push(g); }
+    }
+    for (let k = 1; k < p.api.length; k++) {
+      const prevEnd = p.api[k - 1].end; const start = p.api[k].start;
+      const res = Object.values(p.toolRes).filter((t) => num(t) && t > prevEnd && t <= start);
+      if (res.length) postGap.push(start - Math.max(...res));
+    }
+  }
+  const lo = run.startedAt; const hi = run.endedAt; const wall = hi - lo;
+  const apiIv = api.map((a) => [a.start, a.end]);
+  const busyApi = unionMs(apiIv, lo, hi); const busyTools = unionMs(toolIntervals, lo, hi);
+  const busyAny = unionMs([...apiIv, ...toolIntervals], lo, hi);
+  const firstReq = api.length ? Math.min(...api.map((a) => a.start)) : null;
+  const overhead = {
+    spawn_to_init_ms: initS ? initS.t - lo : null,
+    spawn_to_first_api_request_ms: num(firstReq) ? firstReq - lo : null,
+    gapsMs: { 'model block -> tool start': preGap, 'tool end -> next API request': postGap },
+    wallMs: wall, apiBusyMs: busyApi, toolBusyMs: busyTools, idleMs: wall - busyAny,
+  };
+
+  const summary = {
+    label: run.label, runName: run.runName, quick: run.quick,
+    context: {
+      model: init.model, claudeVersion: init.claude_code_version, tools: init.tools, mcpServers: (init.mcp_servers || []).map((m) => m.name),
+      apiKeySource: init.apiKeySource, effort: run.effort,
+      provider: Object.values(final.modelUsage || {})[0]?.provider,
+      inferenceGeo: final.usage?.inference_geo,
+    },
+    totals: {
+      harnessWallMs: wall, duration_ms: final.duration_ms, duration_api_ms: final.duration_api_ms, ttft_ms: final.ttft_ms,
+      num_turns: final.num_turns, cost_usd: final.total_cost_usd, permission_denials: (final.permission_denials || []).length,
+      subagents: final.subagent_stats?.spawned, toolCalls: toolEv.length, toolCallsTimed: timedEv.length, toolFailures: failures,
+      apiRequests: api.length, transcriptsFound: transcripts.length, exitCode: run.exitCode,
+      costState: parsed[0]?.costState ? { totalAPIDuration: parsed[0].costState.totalAPIDuration, totalToolDuration: parsed[0].costState.totalToolDuration, totalDuration: parsed[0].costState.totalDuration } : null,
+    },
+    sanity: run.sanity, prep: run.prep, subagentSpansMs: spanMs, overhead: { ...overhead, gapsMs: undefined },
+    samples: { tools: toolsS, classes: classesS, api: apiS, apiFirstBlock: apiFirst, apiMsPerOutTok: apiPerTok, apiBands, gaps: overhead.gapsMs, cal: calS },
+    slowestBash: nonAgent.filter((h) => h.tool === 'Bash' || h.tool === 'PowerShell').sort((a, b) => b.dur - a.dur).slice(0, 10).map((h) => ({ ms: h.dur, agent: who(h.agent), cmd: (h.cmd || '').replace(/\s+/g, ' ').slice(0, 110) })),
+  };
+  summary.md = runMarkdown(summary, ops);
+  writeJSON(path.join(OUT, 'summary.json'), summary);
+  fs.writeFileSync(path.join(OUT, 'summary.md'), summary.md);
+  return summary;
+}
+
+const row = (cells, widths) => cells.map((c, i) => (i === 0 ? String(c ?? '-').padEnd(widths[i]) : String(c ?? '-').padStart(widths[i]))).join('  ');
+function statTable(title, obj, unit = 'ms') {
+  const keys = Object.keys(obj || {}).sort((a, b) => (stats(obj[b]).total || 0) - (stats(obj[a]).total || 0));
+  if (!keys.length) return `${title}\n  (no samples)\n`;
+  const w = [Math.max(28, ...keys.map((k) => k.length)), 5, 8, 8, 10];
+  const lines = [title, row(['', 'n', 'median', 'p90', `total ${unit}`], w)];
+  for (const k of keys) { const s = stats(obj[k]); lines.push(row([k, s.n, s.median, s.p90, s.total], w)); }
+  return `${lines.join('\n')}\n`;
+}
+
+function runMarkdown(s, ops) {
+  const c = s.context; const t = s.totals; const o = s.overhead;
+  const calByTool = {};
+  for (const op of ops) { const v = s.samples.cal[op.id]; if (v) (calByTool[op.tool] ||= []).push(...v); }
+  const missingCal = ops.filter((op) => !s.samples.cal[op.id]).map((op) => op.id);
+  const L = [];
+  L.push(`# ${s.label} · ${s.runName}`);
+  L.push(`model ${c.model} · effort ${c.effort} · Claude Code ${c.claudeVersion} · provider ${c.provider || '?'} · MCP servers: ${c.mcpServers?.length ? c.mcpServers.join(',') : 'none'}`);
+  L.push('```');
+  L.push(statTable('TOOL CALLS: execution time per call (ms)', s.samples.tools));
+  L.push(statTable('BASH BY COMMAND CLASS (ms)', s.samples.classes));
+  L.push(statTable('MODEL API REQUESTS: request sent -> last block received (ms)', s.samples.api));
+  L.push(statTable('MODEL API: request sent -> first block (ms)', s.samples.apiFirstBlock));
+  L.push(statTable('MODEL API: ms per output token (requests with >=100 output tokens)', s.samples.apiMsPerOutTok, 'ms/tok'));
+  L.push(statTable('CLAUDE CODE OVERHEAD: gaps between operations (ms)', s.samples.gaps));
+  L.push(`startup: spawn -> session init ${o.spawn_to_init_ms ?? '-'} ms · spawn -> first API request ${o.spawn_to_first_api_request_ms ?? '-'} ms`);
+  L.push(`timeline: wall ${fmtDur(o.wallMs)} · model busy ${fmtDur(o.apiBusyMs)} · tools busy ${fmtDur(o.toolBusyMs)} · neither (Claude Code / idle) ${fmtDur(o.idleMs)}`);
+  L.push('');
+  L.push(statTable(`CALIBRATION: identical scripted ops, by tool (${ops.length - missingCal.length}/${ops.length} matched)`, calByTool));
+  if (missingCal.length) L.push(`unmatched: ${missingCal.join(' ')}`);
+  L.push('CONTEXT ONLY (not a score: the two agents do different work)');
+  L.push(`  turns ${t.num_turns ?? '-'} · tool calls ${t.toolCalls} (${t.toolFailures} failed) · API requests ${t.apiRequests} · subagents ${t.subagents ?? '-'} · cost $${num(t.cost_usd) ? t.cost_usd.toFixed(2) : '-'} · permission denials ${t.permission_denials}`);
+  L.push(`  duration_ms ${t.duration_ms ?? '-'} · duration_api_ms ${t.duration_api_ms ?? '-'} · exit ${t.exitCode}`);
+  if (s.sanity) L.push(`  agent's app: build ${s.sanity.build.ok ? 'pass' : 'FAIL'} · tests ${s.sanity.test.ok ? 'pass' : 'FAIL'} · research.md ${s.sanity.researchWords}w · audit.md ${s.sanity.auditWords}w`);
+  L.push(`  subagent spans: ${Object.entries(s.subagentSpansMs).map(([k, v]) => `${k} ${v == null ? '-' : fmtDur(v)}`).join(' · ') || '-'}`);
+  L.push('```');
+  return L.join('\n');
+}
+
+// ---------------------------------------------------------------- pooled report + compare
+function runDirs(dir) {
+  try { return fs.readdirSync(dir).filter((d) => /^run-\d+$/.test(d)).sort((a, b) => Number(a.slice(4)) - Number(b.slice(4))); } catch { return []; }
+}
+function pooled(dir) {
+  const env = readJSON(path.join(dir, 'env.json'), {});
+  const machineR = readJSON(path.join(dir, 'machine.json'));
+  const runs = runDirs(dir).map((d) => readJSON(path.join(dir, d, 'summary.json'))).filter(Boolean);
+  const merge = (key) => { const out = {}; for (const r of runs) for (const [k, arr] of Object.entries(r.samples?.[key] || {})) (out[k] ||= []).push(...arr); return out; };
+  return { env, machine: machineR, runs, tools: merge('tools'), classes: merge('classes'), api: merge('api'), apiFirstBlock: merge('apiFirstBlock'), apiMsPerOutTok: merge('apiMsPerOutTok'), gaps: merge('gaps'), cal: merge('cal') };
+}
+function envLine(e) {
+  if (!e?.platform) return '(no env.json: run preflight)';
+  return `${e.platform} ${e.arch} · ${e.cpuModel} ×${e.cpuCount} · ${e.memGB} GB · node ${e.node} · Claude Code ${e.claude} · auth ${e.auth?.bedrock ? 'Bedrock' : e.auth?.customBaseUrl ? 'custom URL' : 'Anthropic'}${e.defenderRealtime ? ` · Defender RT ${e.defenderRealtime}` : ''}`;
+}
+function machineTable(m) {
+  if (!m?.steps) return 'MACHINE BASELINE\n  (not run)\n';
+  const keys = Object.keys(m.steps); const w = [Math.max(28, ...keys.map((k) => k.length)), 6, 9, 30];
+  const lines = ['MACHINE BASELINE: identical commands, no LLM (ms)', row(['', 'ok', 'median', 'runs'], w)];
+  for (const k of keys) { const s = m.steps[k]; lines.push(row([k, s.ok ? 'ok' : 'ERR', s.median, s.runs.join(',')], w)); }
+  return `${lines.join('\n')}\n`;
+}
+
+function report() {
+  let n = 0;
+  for (const d of fs.existsSync(RESULTS) ? fs.readdirSync(RESULTS) : []) if (/^run-\d+/.test(d) && reportRun(path.join(RESULTS, d))) n++;
+  const p = pooled(RESULTS);
+  const L = [`# Timing results: ${LABEL}`, envLine(p.env), '', '```', machineTable(p.machine), '```', ''];
+  L.push(`## Agent runs pooled (${p.runs.length} full run${p.runs.length === 1 ? '' : 's'})`, '```');
+  L.push(statTable('TOOL CALLS (ms)', p.tools), statTable('BASH BY COMMAND CLASS (ms)', p.classes), statTable('MODEL API REQUESTS (ms)', p.api), statTable('MODEL API first block (ms)', p.apiFirstBlock), statTable('MODEL API ms/output token', p.apiMsPerOutTok, 'ms/tok'), statTable('CLAUDE CODE GAPS (ms)', p.gaps));
+  L.push('```');
+  for (const r of p.runs) L.push('', r.md);
+  const md = L.join('\n');
+  mkdirp(RESULTS);
+  fs.writeFileSync(path.join(RESULTS, 'SUMMARY.md'), md);
+  console.log(md);
+  log(`report: ${n} run(s) processed -> ${fwd(path.join(RESULTS, 'SUMMARY.md'))}`);
+}
+
+function compare() {
+  const [a, b] = positional;
+  if (!a || !b) { console.log('usage: node bench.mjs compare results/<labelA> results/<labelB>'); process.exitCode = 1; return; }
+  const A = pooled(path.resolve(a)); const B = pooled(path.resolve(b));
+  const na = path.basename(path.resolve(a)); const nb = path.basename(path.resolve(b));
+  const ratio = (x, y) => (num(x) && num(y) && x > 0 ? `${(y / x).toFixed(2)}x` : '-');
+  const section = (title, oa, ob, minN = 3) => {
+    const keys = [...new Set([...Object.keys(oa || {}), ...Object.keys(ob || {})])].sort();
+    if (!keys.length) return `${title}\n  (no samples)\n`;
+    const w = [Math.max(28, ...keys.map((k) => k.length)), 5, 8, 8, 5, 8, 8, 9];
+    const lines = [title, row(['', `n ${na}`.slice(0, 5), 'median', 'p90', `n ${nb}`.slice(0, 5), 'median', 'p90', `${nb}/${na}`], w)];
+    for (const k of keys) {
+      const sa = stats(oa?.[k]); const sb = stats(ob?.[k]);
+      const r = sa.n >= minN && sb.n >= minN ? ratio(sa.median, sb.median) : sa.n && sb.n ? `(n<${minN})` : '-';
+      lines.push(row([k, sa.n, sa.median, sa.p90, sb.n, sb.median, sb.p90, r], w));
+    }
+    return `${lines.join('\n')}\n`;
+  };
+  const mA = A.machine?.steps || {}; const mB = B.machine?.steps || {};
+  const mk = [...new Set([...Object.keys(mA), ...Object.keys(mB)])];
+  const mw = [Math.max(28, ...mk.map((k) => k.length)), 10, 10, 9];
+  const mLines = ['MACHINE BASELINE: identical commands, no LLM (median ms)', row(['', na, nb, `${nb}/${na}`], mw)];
+  for (const k of mk) mLines.push(row([k, mA[k]?.ok === false ? 'ERR' : mA[k]?.median, mB[k]?.ok === false ? 'ERR' : mB[k]?.median, ratio(mA[k]?.median, mB[k]?.median)], mw));
+
+  // calibration op ids are stable across machines; group them by tool using the op list
+  const opsRef = readJSON(path.join(path.resolve(a), runDirs(path.resolve(a))[0] || '', 'cal-ops.json'), []);
+  const calA = {}; const calB = {};
+  for (const op of opsRef) { if (A.cal[op.id]) (calA[op.tool] ||= []).push(...A.cal[op.id]); if (B.cal[op.id]) (calB[op.tool] ||= []).push(...B.cal[op.id]); }
+
+  const L = [`# ${na} vs ${nb}: per-operation timing`, `${na}: ${envLine(A.env)}`, `${nb}: ${envLine(B.env)}`, `agent runs pooled: ${na} ${A.runs.length}, ${nb} ${B.runs.length}. Ratio = ${nb} median / ${na} median (>1 means ${nb} is slower).`, '', '```'];
+  L.push(mLines.join('\n'), '');
+  L.push(section('CALIBRATION: identical scripted tool calls, grouped by tool (ms)', calA, calB));
+  L.push(section('TOOL CALLS: all agent tool calls (ms)', A.tools, B.tools));
+  L.push(section('BASH BY COMMAND CLASS (ms)', A.classes, B.classes));
+  L.push(section('MODEL API REQUESTS: full request (ms)', A.api, B.api));
+  L.push(section('MODEL API: first block (ms)', A.apiFirstBlock, B.apiFirstBlock));
+  L.push(section('MODEL API: ms per output token', A.apiMsPerOutTok, B.apiMsPerOutTok));
+  L.push(section('CLAUDE CODE GAPS between operations (ms)', A.gaps, B.gaps));
+  L.push('```');
+  const md = L.join('\n');
+  const outFile = path.join(ROOT, 'results', `compare-${na}-vs-${nb}.md`);
+  mkdirp(path.dirname(outFile)); fs.writeFileSync(outFile, md);
+  console.log(md);
+  log(`compare -> ${fwd(outFile)}`);
+}
+
+// ---------------------------------------------------------------- main
+async function main() {
+  switch (CMD) {
+    case 'hook': return hookCmd();
+    case 'preflight': await preflight(); return;
+    case 'machine': await machine(); return;
+    case 'agent': await agent(); return;
+    case 'report': report(); return;
+    case 'compare': compare(); return;
+    case 'all': {
+      const ok = await preflight();
+      if (!ok) { process.exitCode = 1; return; }
+      if (!flags['skip-machine']) await machine();
+      await agent();
+      report();
+      log(`ALL DONE. Send back: ${fwd(path.join(RESULTS, 'SUMMARY.md'))} (or the whole results/${LABEL} folder).`);
+      return;
+    }
+    default:
+      console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 16).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+  }
+}
+main().catch((e) => { console.error(e); process.exitCode = 1; });
