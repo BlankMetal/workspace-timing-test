@@ -28,13 +28,13 @@ Start the two machines **at roughly the same time**, so both face the same model
 
 **Mac (Terminal):**
 ```bash
-git clone <this repo> ~/wsbench && cd ~/wsbench
+git clone https://github.com/jonathanmurray24/workspace-timing-test.git ~/wsbench && cd ~/wsbench
 node bench.mjs all --label mac
 ```
 
 **WorkSpace (Command Prompt):**
 ```bat
-git clone <this repo> C:\wsbench
+git clone https://github.com/jonathanmurray24/workspace-timing-test.git C:\wsbench
 cd /d C:\wsbench
 node bench.mjs all --label workspace
 ```
