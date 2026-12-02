@@ -103,18 +103,34 @@ function whichCmd(name) {
   const r = sh(IS_WIN ? `where ${name}` : `command -v ${name}`, { timeoutMs: 20000 });
   return r.code === 0 && r.out ? r.out.split(/\r?\n/)[0].trim() : null;
 }
+let bashCache;
 function findBash() {
-  if (!IS_WIN) return whichCmd('bash') || '/bin/bash';
+  if (bashCache !== undefined) return bashCache;
+  if (!IS_WIN) return (bashCache = whichCmd('bash') || '/bin/bash');
   const cands = [
     process.env.CLAUDE_CODE_GIT_BASH_PATH,
     'C:\\Program Files\\Git\\bin\\bash.exe',
     'C:\\Program Files (x86)\\Git\\bin\\bash.exe',
     path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Git', 'bin', 'bash.exe'),
-  ].filter(Boolean);
-  for (const c of cands) if (fs.existsSync(c)) return c;
-  const git = whichCmd('git');
-  if (git) { const b = path.join(path.dirname(path.dirname(git)), 'bin', 'bash.exe'); if (fs.existsSync(b)) return b; }
-  return null;
+  ];
+  // Derive from wherever git itself is installed: walk up from `git --exec-path` and every git.exe on PATH.
+  const roots = [];
+  const ep = sh('git --exec-path', { timeoutMs: 20000 });
+  if (ep.code === 0 && ep.out) roots.push(ep.out.split(/\r?\n/)[0].trim());
+  const wg = sh('where git', { timeoutMs: 20000 });
+  if (wg.code === 0) for (const l of wg.out.split(/\r?\n/)) if (l.trim()) roots.push(path.dirname(l.trim()));
+  for (const r of roots) {
+    let d = path.resolve(r);
+    for (let i = 0; i < 5; i++) {
+      cands.push(path.join(d, 'bin', 'bash.exe'), path.join(d, 'usr', 'bin', 'bash.exe'));
+      const up = path.dirname(d); if (up === d) break; d = up;
+    }
+  }
+  // Any other bash.exe on PATH, except the WSL launcher.
+  const wb = sh('where bash', { timeoutMs: 20000 });
+  if (wb.code === 0) for (const l of wb.out.split(/\r?\n/)) { const p = l.trim(); if (p && !/\\(system32|windowsapps)\\/i.test(p)) cands.push(p); }
+  for (const c of cands) if (c && fs.existsSync(c)) return (bashCache = c);
+  return (bashCache = null);
 }
 function resolveClaude() {
   if (!IS_WIN) return { file: 'claude', shell: false };
@@ -204,6 +220,7 @@ async function preflight() {
     node: process.version, npm: sh('npm --version').out, git: sh('git --version').out,
     claude: claudePath ? sh('claude --version').out : null, claudePath: claudePath ? fwd(claudePath) : null,
     bash: bash ? fwd(bash) : null,
+    gitPath: whichCmd('git'), gitExecPath: sh('git --exec-path').out.split(/\r?\n/)[0] || null,
     // presence flags only, never values
     auth: {
       bedrock: !!process.env.CLAUDE_CODE_USE_BEDROCK, vertex: !!process.env.CLAUDE_CODE_USE_VERTEX,
@@ -223,7 +240,10 @@ async function preflight() {
   if (Number(process.versions.node.split('.')[0]) < 18) problems.push(`Node ${process.version} is too old (need 18+).`);
   if (!env.claude) problems.push('`claude` was not found on PATH.');
   if (!/git version/.test(env.git)) problems.push('`git` was not found on PATH.');
-  if (IS_WIN && !bash) warnings.push('Git Bash not found: Claude Code will use PowerShell for shell commands, which is less comparable with the Mac.');
+  if (IS_WIN && !bash) problems.push(`Git Bash (bash.exe) not found. git is at ${env.gitPath || '?'} (exec-path ${env.gitExecPath || '?'}). `
+    + 'Without Git Bash, Claude Code runs shell commands in PowerShell, so the comparison with the Mac breaks. '
+    + 'Fix: install "Git for Windows" from https://git-scm.com/download/win (the full installer includes Git Bash), '
+    + 'or if bash.exe already exists somewhere, run: set CLAUDE_CODE_GIT_BASH_PATH=<full path to bash.exe>');
   if (IS_WIN && ROOT.length > 30) warnings.push(`Kit folder path is long (${ROOT.length} chars). Move it to something short like D:\\wsbench to avoid Windows path-length errors.`);
   for (const [k, v] of Object.entries(env.reach)) if (v.ms == null) warnings.push(`Could not reach ${k}: ${v.error}${env.auth.proxy ? ' (a proxy is configured; this check ignores it)' : ''}`);
   if (env.freeMemGB < 2) warnings.push(`Only ${env.freeMemGB} GB RAM free.`);
