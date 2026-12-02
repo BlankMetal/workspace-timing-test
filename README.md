@@ -34,11 +34,11 @@ node bench.mjs all --label mac
 
 **WorkSpace (Command Prompt):**
 ```bat
-git clone https://github.com/jonathanmurray24/workspace-timing-test.git C:\wsbench
-cd /d C:\wsbench
+git clone https://github.com/jonathanmurray24/workspace-timing-test.git D:\wsbench
+cd /d D:\wsbench
 node bench.mjs all --label workspace
 ```
-If you can't `git clone`, use **Code → Download ZIP** on GitHub and unzip it to `C:\wsbench`. Keep the path short: Windows has path-length limits, and `node_modules` goes deep.
+On WorkSpaces your home folder is on the D: drive (the user volume), which is where you'd normally work, so use `D:\wsbench`. If you can't `git clone`, use **Code → Download ZIP** on GitHub and unzip it there. Keep the path short: Windows has path-length limits, and `node_modules` goes deep.
 
 `all` runs these steps in order:
 

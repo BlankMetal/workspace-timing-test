@@ -224,7 +224,7 @@ async function preflight() {
   if (!env.claude) problems.push('`claude` was not found on PATH.');
   if (!/git version/.test(env.git)) problems.push('`git` was not found on PATH.');
   if (IS_WIN && !bash) warnings.push('Git Bash not found: Claude Code will use PowerShell for shell commands, which is less comparable with the Mac.');
-  if (IS_WIN && ROOT.length > 30) warnings.push(`Kit folder path is long (${ROOT.length} chars). Move it to something short like C:\\wsbench to avoid Windows path-length errors.`);
+  if (IS_WIN && ROOT.length > 30) warnings.push(`Kit folder path is long (${ROOT.length} chars). Move it to something short like D:\\wsbench to avoid Windows path-length errors.`);
   for (const [k, v] of Object.entries(env.reach)) if (v.ms == null) warnings.push(`Could not reach ${k}: ${v.error}${env.auth.proxy ? ' (a proxy is configured; this check ignores it)' : ''}`);
   if (env.freeMemGB < 2) warnings.push(`Only ${env.freeMemGB} GB RAM free.`);
 
@@ -770,8 +770,9 @@ function compare() {
   const section = (title, oa, ob, minN = 3) => {
     const keys = [...new Set([...Object.keys(oa || {}), ...Object.keys(ob || {})])].sort();
     if (!keys.length) return `${title}\n  (no samples)\n`;
-    const w = [Math.max(28, ...keys.map((k) => k.length)), 5, 8, 8, 5, 8, 8, 9];
-    const lines = [title, row(['', `n ${na}`.slice(0, 5), 'median', 'p90', `n ${nb}`.slice(0, 5), 'median', 'p90', `${nb}/${na}`], w)];
+    const lw = Math.max(8, na.length + 4, nb.length + 4);
+    const w = [Math.max(28, ...keys.map((k) => k.length)), 5, lw, 8, 5, lw, 8, Math.max(9, na.length + nb.length + 2)];
+    const lines = [title, row(['', 'n', `${na} med`, 'p90', 'n', `${nb} med`, 'p90', `${nb}/${na}`], w)];
     for (const k of keys) {
       const sa = stats(oa?.[k]); const sb = stats(ob?.[k]);
       const r = sa.n >= minN && sb.n >= minN ? ratio(sa.median, sb.median) : sa.n && sb.n ? `(n<${minN})` : '-';
