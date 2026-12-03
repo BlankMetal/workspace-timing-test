@@ -6,12 +6,14 @@
 //   node bench.mjs preflight                environment + reachability check
 //   node bench.mjs machine [--quick]        deterministic baseline (no LLM)
 //   node bench.mjs agent [--quick]          one instrumented headless Claude Code run
+//   node bench.mjs parallel --levels 1,4,8  N Claude Code sessions at once, one ticket each (own git worktree)
 //   node bench.mjs report                   (re)build results/<label>/SUMMARY.md
 //   node bench.mjs compare results/mac results/workspace
 //
 // Common flags: --label <name> (default: mac / workspace / <platform>)
 //               --model <alias> (default opus)  --effort <level> (default medium)
-//               --budget <usd> (default 25)     --run <n>  --skip-machine
+//               --budget <usd> (default 25; parallel: per session, default 10)
+//               --routes <n> (parallel: size of the generated app, default 60)  --run <n>  --skip-machine
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -50,7 +52,7 @@ const MODEL = String(flags.model || 'opus');
 const EFFORT = String(flags.effort || 'medium');
 const BUDGET = String(flags.budget || '25');
 const NEXT_ENV = { NEXT_TELEMETRY_DISABLED: '1' };
-const CNA = `npx --yes create-next-app@${NEXT_VERSION} app --yes --ts --eslint --tailwind --app --use-npm --disable-git --skip-install`;
+const cna = (name) => `npx --yes create-next-app@${NEXT_VERSION} ${name} --yes --ts --eslint --tailwind --app --use-npm --disable-git --skip-install`;
 const CLONE = `git -c core.longpaths=true clone --quiet --depth 1 --branch ${REACT_TAG} ${REACT_URL} react`;
 
 // ---------------------------------------------------------------- utils
@@ -99,6 +101,9 @@ const timed = (fn) => {
   return ms;
 };
 
+function freeDiskGB(p) {
+  try { const st = fs.statfsSync(p); return +((st.bavail * st.bsize) / 2 ** 30).toFixed(1); } catch { return null; }
+}
 function whichCmd(name) {
   const r = sh(IS_WIN ? `where ${name}` : `command -v ${name}`, { timeoutMs: 20000 });
   return r.code === 0 && r.out ? r.out.split(/\r?\n/)[0].trim() : null;
@@ -216,7 +221,7 @@ async function preflight() {
     platform: process.platform, release: os.release(), arch: os.arch(),
     cpuModel: cpus[0]?.model?.trim(), cpuCount: cpus.length,
     memGB: +(os.totalmem() / 2 ** 30).toFixed(1), freeMemGB: +(os.freemem() / 2 ** 30).toFixed(1),
-    root: fwd(ROOT), rootLength: ROOT.length,
+    root: fwd(ROOT), rootLength: ROOT.length, freeDiskGB: freeDiskGB(ROOT),
     node: process.version, npm: sh('npm --version').out, git: sh('git --version').out,
     claude: claudePath ? sh('claude --version').out : null, claudePath: claudePath ? fwd(claudePath) : null,
     bash: bash ? fwd(bash) : null,
@@ -247,11 +252,12 @@ async function preflight() {
   if (IS_WIN && ROOT.length > 30) warnings.push(`Kit folder path is long (${ROOT.length} chars). Move it to something short like D:\\wsbench to avoid Windows path-length errors.`);
   for (const [k, v] of Object.entries(env.reach)) if (v.ms == null) warnings.push(`Could not reach ${k}: ${v.error}${env.auth.proxy ? ' (a proxy is configured; this check ignores it)' : ''}`);
   if (env.freeMemGB < 2) warnings.push(`Only ${env.freeMemGB} GB RAM free.`);
+  if (num(env.freeDiskGB) && env.freeDiskGB < 8) warnings.push(`Only ${env.freeDiskGB} GB disk free here. A full run needs ~3 GB; parallel with 8 sessions needs ~8 GB.`);
 
   console.log(`\n=== preflight: ${LABEL} ===`);
   console.log(`${env.platform} ${env.arch} · ${env.cpuModel} ×${env.cpuCount} · ${env.memGB} GB RAM`);
   console.log(`node ${env.node} · npm ${env.npm} · ${env.git} · Claude Code ${env.claude}`);
-  console.log(`bash: ${env.bash || 'NOT FOUND'}${IS_WIN ? ` · Defender real-time: ${env.defenderRealtime}` : ''}`);
+  console.log(`bash: ${env.bash || 'NOT FOUND'}${IS_WIN ? ` · Defender real-time: ${env.defenderRealtime}` : ''} · free disk ${env.freeDiskGB ?? '?'} GB`);
   console.log(`auth: ${env.auth.bedrock ? 'Amazon Bedrock' : env.auth.vertex ? 'Vertex' : env.auth.customBaseUrl ? 'custom base URL' : 'Anthropic (direct)'}${env.auth.proxy ? ' · proxy set' : ''}`);
   console.log(`reachability: ${Object.entries(env.reach).map(([k, v]) => `${k} ${v.ms ?? 'FAIL'}ms`).join(' · ')}`);
   for (const w of warnings) console.log(`WARN  ${w}`);
@@ -297,7 +303,7 @@ async function machine() {
   for (const [name, url] of endpoints()) {
     await step(`https_${name}`, R(5), async () => { const r = await httpsTiming(url); if (r.ms == null) throw new Error(r.error); return r.ms; }, 'new connection: DNS+TCP+TLS+first byte');
   }
-  await step('scaffold_next_app', 1, () => sh(CNA, { cwd: dir, env: NEXT_ENV }), `create-next-app@${NEXT_VERSION} (no install)`);
+  await step('scaffold_next_app', 1, () => sh(cna('app'), { cwd: dir, env: NEXT_ENV }), `create-next-app@${NEXT_VERSION} (no install)`);
   await step('npm_install_cold', 1, () => sh('npm install --no-audit --no-fund', { cwd: app, env: { npm_config_cache: cache } }), 'empty npm cache');
   await step('npm_ci_warm', R(2), () => { rmrf(path.join(app, 'node_modules')); return sh('npm ci --no-audit --no-fund --prefer-offline', { cwd: app, env: { npm_config_cache: cache } }); }, 'warm npm cache');
   const nm = path.join(app, 'node_modules');
@@ -388,6 +394,75 @@ function renderTask({ RUN, APP, REACT, CAL, ops, quick }) {
   return t.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] ?? `{{${k}}}`);
 }
 
+// ---------------------------------------------------------------- Claude launcher (shared by agent + parallel)
+function claudeTools() {
+  const tools = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'Agent'];
+  if (IS_WIN && !findBash()) tools.push('PowerShell');
+  return tools;
+}
+
+// One instrumented headless session: async PostToolUse/Subagent hooks append to OUT/hooks.jsonl, and every
+// stream-json line is stamped with its arrival time in OUT/stream.jsonl. The session starts clean on every
+// machine: no MCP servers, no user settings/plugins/skills, no CLAUDE.md.
+function launchClaude({ cwd, OUT, prompt, budget }) {
+  mkdirp(OUT);
+  const hookCmd = `node "${fwd(path.join(ROOT, 'bench.mjs'))}" hook "${fwd(OUT)}"`;
+  const hook = [{ hooks: [{ type: 'command', command: hookCmd, async: true }] }];
+  const settingsFile = path.join(OUT, 'settings.json');
+  writeJSON(settingsFile, { hooks: { PostToolUse: hook, PostToolUseFailure: hook, SubagentStart: hook, SubagentStop: hook } });
+  const tools = claudeTools();
+  const args = [
+    '-p', prompt,
+    '--output-format', 'stream-json', '--verbose',
+    '--model', MODEL, '--effort', EFFORT,
+    '--settings', fwd(settingsFile),
+    '--strict-mcp-config', '--setting-sources', 'project,local', '--disable-slash-commands',
+    '--tools', tools.join(','), '--allowedTools', tools.join(','),
+    '--permission-mode', 'acceptEdits', '--max-budget-usd', String(budget),
+  ];
+  const childEnv = {
+    ...process.env, ...NEXT_ENV,
+    CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
+    DISABLE_AUTOUPDATER: '1',
+    CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(3 * 3600 * 1000),
+    BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1200000',
+  };
+  const bin = resolveClaude();
+  const startedAt = Date.now();
+  const child = bin.shell
+    ? spawn([bin.file, ...args].map(quoteArg).join(' '), { cwd, env: childEnv, shell: true, windowsHide: true })
+    : spawn(bin.file, args, { cwd, env: childEnv, windowsHide: true });
+  child.stdin.end();
+  const streamOut = fs.createWriteStream(path.join(OUT, 'stream.jsonl'));
+  const errOut = fs.createWriteStream(path.join(OUT, 'stderr.txt'));
+  const state = { events: 0, lastText: '' };
+  let buf = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    const t = Date.now(); buf += chunk; let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+      if (!line) continue;
+      state.events++; streamOut.write(`${JSON.stringify({ t, line })}\n`);
+      if (line.includes('"type":"result"')) { try { state.lastText = JSON.parse(line).result || ''; } catch { /* ignore */ } }
+    }
+  });
+  child.stderr.on('data', (c) => errOut.write(c));
+  const hooksFile = path.join(OUT, 'hooks.jsonl');
+  const hookCount = () => { try { return fs.readFileSync(hooksFile, 'utf8').split('\n').filter(Boolean).length; } catch { return 0; } };
+  const done = new Promise((resolve) => {
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return; settled = true;
+      const endedAt = Date.now(); streamOut.end(); errOut.end();
+      resolve({ exitCode: code, startedAt, endedAt, tools, lastText: state.lastText });
+    };
+    child.on('close', finish);
+    child.on('error', (e) => { errOut.write(String(e)); finish(-1); });
+  });
+  return { state, startedAt, hookCount, done };
+}
+
 // ---------------------------------------------------------------- agent run
 function nextRunNumber() {
   let n = 1;
@@ -405,7 +480,7 @@ async function agent() {
 
   log(`agent ${runName}: prep (identical inputs on every machine) -> ${fwd(RUN)}`);
   const prep = {};
-  prep.scaffold = sh(CNA, { cwd: RUN, env: NEXT_ENV });
+  prep.scaffold = sh(cna('app'), { cwd: RUN, env: NEXT_ENV });
   prep.install = prep.scaffold.code === 0 ? sh('npm install --no-audit --no-fund', { cwd: APP }) : { code: -1, tail: 'skipped' };
   prep.clone = sh(CLONE, { cwd: RUN });
   makeCalFixtures(CAL);
@@ -418,61 +493,14 @@ async function agent() {
   writeJSON(path.join(OUT, 'cal-ops.json'), ops);
   fs.writeFileSync(path.join(RUN, 'AGENT_TASK.md'), renderTask({ RUN, APP, REACT, CAL, ops, quick }));
 
-  const hookCmd = `node "${fwd(path.join(ROOT, 'bench.mjs'))}" hook "${fwd(OUT)}"`;
-  const hook = [{ hooks: [{ type: 'command', command: hookCmd, async: true }] }];
-  const settingsFile = path.join(OUT, 'settings.json');
-  writeJSON(settingsFile, { hooks: { PostToolUse: hook, PostToolUseFailure: hook, SubagentStart: hook, SubagentStop: hook } });
-
-  const bash = findBash();
-  const tools = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'Agent'];
-  if (IS_WIN && !bash) tools.push('PowerShell');
-  const args = [
-    '-p', 'Read the file AGENT_TASK.md in the current directory and follow it exactly.',
-    '--output-format', 'stream-json', '--verbose',
-    '--model', MODEL, '--effort', EFFORT,
-    '--settings', fwd(settingsFile),
-    '--strict-mcp-config', '--setting-sources', 'project,local', '--disable-slash-commands',
-    '--tools', tools.join(','), '--allowedTools', tools.join(','),
-    '--permission-mode', 'acceptEdits', '--max-budget-usd', BUDGET,
-  ];
-  const childEnv = {
-    ...process.env, ...NEXT_ENV,
-    CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', // no user/project CLAUDE.md on either machine
-    DISABLE_AUTOUPDATER: '1',
-    CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(3 * 3600 * 1000),
-    BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1200000',
-  };
-
-  const bin = resolveClaude();
   log(`agent ${runName}: launching headless Claude Code (model ${MODEL}, effort ${EFFORT}, budget $${BUDGET}). This takes a while; progress every 30s.`);
-  const startedAt = Date.now();
-  const child = bin.shell
-    ? spawn([bin.file, ...args].map(quoteArg).join(' '), { cwd: RUN, env: childEnv, shell: true, windowsHide: true })
-    : spawn(bin.file, args, { cwd: RUN, env: childEnv, windowsHide: true });
-  child.stdin.end();
-  const streamOut = fs.createWriteStream(path.join(OUT, 'stream.jsonl'));
-  const errOut = fs.createWriteStream(path.join(OUT, 'stderr.txt'));
-  let buf = ''; let events = 0; let lastText = '';
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    const t = Date.now(); buf += chunk; let i;
-    while ((i = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-      if (!line) continue;
-      events++; streamOut.write(`${JSON.stringify({ t, line })}\n`);
-      if (line.includes('"type":"result"')) { try { lastText = JSON.parse(line).result || ''; } catch { /* ignore */ } }
-    }
-  });
-  child.stderr.on('data', (c) => errOut.write(c));
-  const hooksFile = path.join(OUT, 'hooks.jsonl');
-  const countHooks = () => { try { return fs.readFileSync(hooksFile, 'utf8').split('\n').filter(Boolean).length; } catch { return 0; } };
-  const hb = setInterval(() => log(`agent running ${fmtDur(Date.now() - startedAt)} · ${events} stream events · ${countHooks()} tool/subagent events`), 30000);
-  const exitCode = await new Promise((r) => { child.on('close', r); child.on('error', (e) => { errOut.write(String(e)); r(-1); }); });
-  const endedAt = Date.now();
+  const h = launchClaude({ cwd: RUN, OUT, prompt: 'Read the file AGENT_TASK.md in the current directory and follow it exactly.', budget: BUDGET });
+  const hb = setInterval(() => log(`agent running ${fmtDur(Date.now() - h.startedAt)} · ${h.state.events} stream events · ${h.hookCount()} tool/subagent events`), 30000);
+  const res = await h.done;
   clearInterval(hb);
-  streamOut.end(); errOut.end();
   await sleep(4000); // let async hooks land
-  log(`agent ${runName}: claude exited (${exitCode}) after ${fmtDur(endedAt - startedAt)}. Last reply: ${String(lastText).slice(0, 80)}`);
+  const { startedAt, endedAt, exitCode, tools } = res;
+  log(`agent ${runName}: claude exited (${exitCode}) after ${fmtDur(endedAt - startedAt)}. Last reply: ${String(res.lastText).slice(0, 80)}`);
 
   const run = {
     label: LABEL, runName, quick, model: MODEL, effort: EFFORT, budget: BUDGET, tools, startedAt, endedAt, wallMs: endedAt - startedAt, exitCode,
@@ -490,6 +518,225 @@ async function agent() {
   const s = reportRun(OUT);
   if (s) console.log(`\n${s.md}\n`);
   return OUT;
+}
+
+// ---------------------------------------------------------------- parallel sessions (many agents, one ticket each)
+const ROUTES = Number(flags.routes || 60);
+const pad3 = (n) => String(n).padStart(3, '0');
+
+// A deterministic "large app": N routes, each with a server component and a client component, so builds,
+// type checks and lint do the kind of work a real multi-page application does.
+function genBigApp(dir, routes) {
+  const comp = path.join(dir, 'components', 'generated'); const pages = path.join(dir, 'app', '(generated)');
+  mkdirp(comp); mkdirp(pages);
+  for (let i = 1; i <= routes; i++) {
+    const n = pad3(i);
+    fs.writeFileSync(path.join(comp, `Card${n}.tsx`), [
+      `export type Card${n}Item = { id: number; label: string; value: number };`,
+      `export type Card${n}Props = { title: string; items: Card${n}Item[] };`,
+      ``,
+      `export function summarize${n}(items: Card${n}Item[]): { total: number; max: number; avg: number } {`,
+      `  const total = items.reduce((sum, x) => sum + x.value, 0);`,
+      `  const max = items.reduce((m, x) => Math.max(m, x.value), 0);`,
+      `  return { total, max, avg: items.length ? total / items.length : 0 };`,
+      `}`,
+      ``,
+      `export default function Card${n}({ title, items }: Card${n}Props) {`,
+      `  const s = summarize${n}(items);`,
+      `  return (`,
+      `    <section className="rounded-lg border p-4">`,
+      `      <h2 className="font-semibold">{title}</h2>`,
+      `      <p className="text-sm text-gray-500">total {s.total} · max {s.max} · avg {s.avg.toFixed(1)}</p>`,
+      `      <ul className="mt-2 grid grid-cols-3 gap-1">`,
+      `        {items.map((it) => (`,
+      `          <li key={it.id}>{it.label}: {it.value}</li>`,
+      `        ))}`,
+      `      </ul>`,
+      `    </section>`,
+      `  );`,
+      `}`,
+      ``].join('\n'));
+    fs.writeFileSync(path.join(comp, `Table${n}.tsx`), [
+      `'use client';`,
+      ``,
+      `import { useMemo, useState } from 'react';`,
+      ``,
+      `export type Row${n} = { id: number; name: string; score: number; group: string };`,
+      `const COLUMNS${n} = ['id', 'name', 'score', 'group'] as const;`,
+      ``,
+      `export default function Table${n}({ rows }: { rows: Row${n}[] }) {`,
+      `  const [key, setKey] = useState<keyof Row${n}>('id');`,
+      `  const [asc, setAsc] = useState(true);`,
+      `  const sorted = useMemo(() => {`,
+      `    const out = [...rows].sort((a, b) => String(a[key]).localeCompare(String(b[key]), undefined, { numeric: true }));`,
+      `    return asc ? out : out.reverse();`,
+      `  }, [rows, key, asc]);`,
+      `  return (`,
+      `    <table className="w-full text-sm">`,
+      `      <thead>`,
+      `        <tr>`,
+      `          {COLUMNS${n}.map((k) => (`,
+      `            <th key={k}>`,
+      `              <button type="button" onClick={() => { if (k === key) setAsc(!asc); else { setKey(k); setAsc(true); } }}>{k}</button>`,
+      `            </th>`,
+      `          ))}`,
+      `        </tr>`,
+      `      </thead>`,
+      `      <tbody>`,
+      `        {sorted.map((r) => (`,
+      `          <tr key={r.id}><td>{r.id}</td><td>{r.name}</td><td>{r.score}</td><td>{r.group}</td></tr>`,
+      `        ))}`,
+      `      </tbody>`,
+      `    </table>`,
+      `  );`,
+      `}`,
+      ``].join('\n'));
+    mkdirp(path.join(pages, `section-${n}`));
+    fs.writeFileSync(path.join(pages, `section-${n}`, 'page.tsx'), [
+      `import Card${n} from '@/components/generated/Card${n}';`,
+      `import Table${n} from '@/components/generated/Table${n}';`,
+      ``,
+      `const items = Array.from({ length: 12 }, (_, i) => ({ id: i, label: 'Item ' + i, value: (i * ${i} * 7919) % 97 }));`,
+      `const rows = Array.from({ length: 25 }, (_, i) => ({ id: i, name: 'Row ' + i, score: ((i + ${i}) * 31) % 100, group: ['a', 'b', 'c'][i % 3] }));`,
+      ``,
+      `export const metadata = { title: 'Section ${n}' };`,
+      ``,
+      `export default function Page() {`,
+      `  return (`,
+      `    <main className="space-y-6 p-8">`,
+      `      <h1 className="text-2xl font-bold">Section ${n}</h1>`,
+      `      <Card${n} title="Summary ${n}" items={items} />`,
+      `      <Table${n} rows={rows} />`,
+      `    </main>`,
+      `  );`,
+      `}`,
+      ``].join('\n'));
+  }
+}
+
+function loadTickets() {
+  const txt = fs.readFileSync(path.join(ROOT, 'tickets.md'), 'utf8').replace(/<!--[\s\S]*?-->\n?/g, '');
+  const parts = txt.split(/^## (?=T\d+\b)/m);
+  const preamble = parts[0].trim();
+  const tickets = parts.slice(1).map((p) => {
+    const nl = p.indexOf('\n'); const head = p.slice(0, nl).trim(); const body = p.slice(nl + 1).trim();
+    const m = /^(T\d+)\s*[—-]\s*(.+)$/.exec(head);
+    return m ? { id: m[1], title: m[2].trim(), body } : null;
+  }).filter(Boolean);
+  return { preamble, tickets };
+}
+function renderTicket(preamble, t, dir, sessions) {
+  const vars = { ID: t.id, TITLE: t.title, TICKET: t.body, DIR: fwd(dir), SESSIONS: String(sessions), NEXT_VERSION };
+  return `${preamble.replace(/\{\{(\w+)\}\}/g, (_, k) => vars[k] ?? `{{${k}}}`)}\n`;
+}
+
+// CPU % (all cores) and free RAM every 2 s, written to resources.jsonl.
+function startSampler(file) {
+  const snap = () => os.cpus().map((c) => c.times);
+  let prev = snap(); const samples = []; const last = { cpu: null, freeGB: null };
+  const iv = setInterval(() => {
+    const cur = snap(); let idle = 0; let total = 0;
+    cur.forEach((t, k) => {
+      const p = prev[k] || t; const d = (x) => (t[x] || 0) - (p[x] || 0);
+      const tot = d('user') + d('nice') + d('sys') + d('idle') + d('irq'); total += tot; idle += d('idle');
+    });
+    prev = cur;
+    const rec = { t: Date.now(), cpu: total > 0 ? Math.round(100 * (1 - idle / total)) : null, freeGB: +(os.freemem() / 2 ** 30).toFixed(2) };
+    last.cpu = rec.cpu; last.freeGB = rec.freeGB; samples.push(rec);
+    try { fs.appendFileSync(file, `${JSON.stringify(rec)}\n`); } catch { /* ignore */ }
+  }, 2000);
+  return {
+    last,
+    stop() {
+      clearInterval(iv);
+      const cpu = samples.map((x) => x.cpu).filter(num); const free = samples.map((x) => x.freeGB).filter(num);
+      return {
+        samples: samples.length, cpuAvg: cpu.length ? Math.round(cpu.reduce((a, b) => a + b, 0) / cpu.length) : null,
+        cpuP90: quantile(cpu, 0.9), pctTimeCpuOver90: cpu.length ? Math.round((100 * cpu.filter((c) => c >= 90).length) / cpu.length) : null,
+        freeGBMin: free.length ? Math.min(...free) : null, totalGB: +(os.totalmem() / 2 ** 30).toFixed(1), cores: os.cpus().length,
+      };
+    },
+  };
+}
+
+function nextRoundNumber(n) {
+  let r = 1;
+  try { for (const d of fs.readdirSync(RESULTS)) { const m = new RegExp(`^par-${n}-r(\\d+)$`).exec(d); if (m) r = Math.max(r, Number(m[1]) + 1); } } catch { /* none yet */ }
+  return r;
+}
+
+async function parallel() {
+  const levels = String(flags.levels || flags.sessions || '4').split(',').map((x) => Number(x.trim())).filter((n) => n > 0);
+  for (const n of levels) await parallelRound(n);
+  report();
+}
+
+async function parallelRound(N) {
+  const { preamble, tickets } = loadTickets();
+  if (N > tickets.length) { log(`only ${tickets.length} tickets defined; cannot run ${N} sessions`); process.exitCode = 1; return; }
+  const budget = String(flags.budget || '10');
+  const roundName = `par-${N}-r${nextRoundNumber(N)}`;
+  const ROUND = path.join(WORK, 'parallel', roundName); const OUT = path.join(RESULTS, roundName);
+  rmrf(ROUND); rmrf(OUT); mkdirp(ROUND); mkdirp(OUT);
+  const BASE = path.join(ROUND, 'base');
+
+  log(`parallel ${roundName}: prep base app (${ROUTES} generated routes) + ${N} git worktrees -> ${fwd(ROUND)}`);
+  const prep = {};
+  prep.scaffold = sh(cna('base'), { cwd: ROUND, env: NEXT_ENV });
+  if (prep.scaffold.code === 0) genBigApp(BASE, ROUTES);
+  prep.install = prep.scaffold.code === 0 ? sh('npm install --no-audit --no-fund', { cwd: BASE }) : { code: -1, tail: 'skipped' };
+  prep.git = prep.install.code === 0
+    ? sh('git init -q && git config user.name bench && git config user.email bench@example.invalid && git config core.longpaths true && git add -A && git commit -q -m base', { cwd: BASE })
+    : { code: -1, tail: 'skipped' };
+  for (const [k, v] of Object.entries(prep)) {
+    log(`prep ${k.padEnd(8)} ${v.code === 0 ? 'ok ' : 'ERR'} ${v.ms ?? '-'} ms`);
+    if (v.code !== 0) { console.log(v.tail); log('prep failed; fix the error above and re-run.'); process.exitCode = 1; return; }
+  }
+  fs.appendFileSync(path.join(BASE, '.git', 'info', 'exclude'), '\nTASK.md\n');
+  const sessions = [];
+  for (let i = 1; i <= N; i++) {
+    const t = tickets[i - 1]; const dir = path.join(ROUND, `s${i}`);
+    const w = sh(`git worktree add -q -b ticket-${t.id.toLowerCase()} "${fwd(dir)}"`, { cwd: BASE });
+    if (w.code !== 0) { console.log(w.tail); log(`git worktree for session ${i} failed`); process.exitCode = 1; return; }
+    fs.writeFileSync(path.join(dir, 'TASK.md'), renderTicket(preamble, t, dir, N));
+    sessions.push({ i, t, dir, OUT: path.join(OUT, `s${i}-${t.id}`) });
+  }
+  if (flags['prep-only']) { log(`prep-only: base app and worktrees ready in ${fwd(ROUND)}`); rmrf(OUT); return; }
+
+  log(`parallel ${roundName}: launching ${N} Claude Code session(s) at once (model ${MODEL}, effort ${EFFORT}, budget $${budget} each). Progress every 30s.`);
+  const sampler = startSampler(path.join(OUT, 'resources.jsonl'));
+  const t0 = Date.now();
+  const handles = sessions.map((s) => ({ s, finished: false, h: launchClaude({ cwd: s.dir, OUT: s.OUT, prompt: 'Read the file TASK.md in the current directory and follow it exactly.', budget }) }));
+  const hb = setInterval(() => {
+    const running = handles.filter((x) => !x.finished).length;
+    const toolEvents = handles.reduce((a, x) => a + x.h.hookCount(), 0);
+    log(`parallel ${roundName}: ${fmtDur(Date.now() - t0)} · ${running}/${N} running · ${toolEvents} tool events · CPU ${sampler.last.cpu ?? '-'}% · free RAM ${sampler.last.freeGB ?? '-'} GB`);
+  }, 30000);
+  const results = await Promise.all(handles.map(async (x) => {
+    const r = await x.h.done; x.finished = true;
+    log(`session ${x.s.i} (${x.s.t.id} ${x.s.t.title}) finished in ${fmtDur(r.endedAt - r.startedAt)}, exit ${r.exitCode}`);
+    return r;
+  }));
+  const endedAt = Date.now();
+  clearInterval(hb);
+  const resources = sampler.stop();
+  await sleep(4000); // let async hooks land
+
+  sessions.forEach((s, k) => {
+    const r = results[k];
+    const head = sh(`git log -1 --format=%s ticket-${s.t.id.toLowerCase()}`, { cwd: BASE });
+    writeJSON(path.join(s.OUT, 'run.json'), {
+      label: LABEL, runName: `${roundName}/s${s.i}-${s.t.id}`, quick: false, parallel: N, ticket: s.t.id, model: MODEL, effort: EFFORT, budget,
+      tools: r.tools, startedAt: r.startedAt, endedAt: r.endedAt, wallMs: r.endedAt - r.startedAt, exitCode: r.exitCode,
+      committed: head.code === 0 && head.out.trim().startsWith(`${s.t.id}:`),
+    });
+  });
+  writeJSON(path.join(OUT, 'round.json'), {
+    label: LABEL, roundName, sessions: N, routes: ROUTES, model: MODEL, effort: EFFORT, budget, startedAt: t0, endedAt, wallMs: endedAt - t0,
+    prep: Object.fromEntries(Object.entries(prep).map(([k, v]) => [k, { ms: v.ms, code: v.code }])), resources,
+  });
+  const rs = reportRound(OUT);
+  if (rs) console.log(`\n${rs.md}\n`);
 }
 
 // ---------------------------------------------------------------- hook (called by Claude Code)
@@ -691,6 +938,8 @@ function reportRun(OUT) {
       num_turns: final.num_turns, cost_usd: final.total_cost_usd, permission_denials: (final.permission_denials || []).length,
       subagents: final.subagent_stats?.spawned, toolCalls: toolEv.length, toolCallsTimed: timedEv.length, toolFailures: failures,
       apiRequests: api.length, transcriptsFound: transcripts.length, exitCode: run.exitCode,
+      rateLimitEvents: stream.filter((x) => x.e.type === 'rate_limit_event' && x.e.rate_limit_info?.status && x.e.rate_limit_info.status !== 'allowed').length,
+      apiErrorStatus: final.api_error_status ?? null, committed: run.committed, ticket: run.ticket,
       costState: parsed[0]?.costState ? { totalAPIDuration: parsed[0].costState.totalAPIDuration, totalToolDuration: parsed[0].costState.totalToolDuration, totalDuration: parsed[0].costState.totalDuration } : null,
     },
     sanity: run.sanity, prep: run.prep, subagentSpansMs: spanMs, overhead: { ...overhead, gapsMs: undefined },
@@ -731,15 +980,92 @@ function runMarkdown(s, ops) {
   L.push(`startup: spawn -> session init ${o.spawn_to_init_ms ?? '-'} ms · spawn -> first API request ${o.spawn_to_first_api_request_ms ?? '-'} ms`);
   L.push(`timeline: wall ${fmtDur(o.wallMs)} · model busy ${fmtDur(o.apiBusyMs)} · tools busy ${fmtDur(o.toolBusyMs)} · neither (Claude Code / idle) ${fmtDur(o.idleMs)}`);
   L.push('');
-  L.push(statTable(`CALIBRATION: identical scripted ops, by tool (${ops.length - missingCal.length}/${ops.length} matched)`, calByTool));
-  if (missingCal.length) L.push(`unmatched: ${missingCal.join(' ')}`);
+  if (ops.length) {
+    L.push(statTable(`CALIBRATION: identical scripted ops, by tool (${ops.length - missingCal.length}/${ops.length} matched)`, calByTool));
+    if (missingCal.length) L.push(`unmatched: ${missingCal.join(' ')}`);
+  }
   L.push('CONTEXT ONLY (not a score: the two agents do different work)');
-  L.push(`  turns ${t.num_turns ?? '-'} · tool calls ${t.toolCalls} (${t.toolFailures} failed) · API requests ${t.apiRequests} · subagents ${t.subagents ?? '-'} · cost $${num(t.cost_usd) ? t.cost_usd.toFixed(2) : '-'} · permission denials ${t.permission_denials}`);
+  L.push(`  turns ${t.num_turns ?? '-'} · tool calls ${t.toolCalls} (${t.toolFailures} failed) · API requests ${t.apiRequests} · subagents ${t.subagents ?? '-'} · cost $${num(t.cost_usd) ? t.cost_usd.toFixed(2) : '-'} · permission denials ${t.permission_denials} · rate-limit events ${t.rateLimitEvents}${t.apiErrorStatus ? ` · API error ${t.apiErrorStatus}` : ''}`);
+  if (t.ticket) L.push(`  ticket ${t.ticket}: ${t.committed ? 'committed' : 'NOT committed'}`);
   L.push(`  duration_ms ${t.duration_ms ?? '-'} · duration_api_ms ${t.duration_api_ms ?? '-'} · exit ${t.exitCode}`);
   if (s.sanity) L.push(`  agent's app: build ${s.sanity.build.ok ? 'pass' : 'FAIL'} · tests ${s.sanity.test.ok ? 'pass' : 'FAIL'} · research.md ${s.sanity.researchWords}w · audit.md ${s.sanity.auditWords}w`);
   L.push(`  subagent spans: ${Object.entries(s.subagentSpansMs).map(([k, v]) => `${k} ${v == null ? '-' : fmtDur(v)}`).join(' · ') || '-'}`);
   L.push('```');
   return L.join('\n');
+}
+
+// ---------------------------------------------------------------- parallel round report
+const SAMPLE_KEYS = ['tools', 'classes', 'api', 'apiFirstBlock', 'apiMsPerOutTok', 'gaps'];
+function mergeSamples(list) {
+  const out = Object.fromEntries(SAMPLE_KEYS.map((k) => [k, {}]));
+  for (const s of list) for (const k of SAMPLE_KEYS) for (const [key, arr] of Object.entries(s?.[k] || {})) (out[k][key] ||= []).push(...arr);
+  return out;
+}
+
+function reportRound(OUT) {
+  const round = readJSON(path.join(OUT, 'round.json'));
+  if (!round) return null;
+  const sess = fs.readdirSync(OUT).filter((d) => /^s\d+-/.test(d)).sort((a, b) => parseInt(a.slice(1), 10) - parseInt(b.slice(1), 10));
+  const sums = sess.map((d) => reportRun(path.join(OUT, d))).filter(Boolean);
+  const samples = mergeSamples(sums.map((x) => x.samples));
+  const r = round.resources || {};
+  const L = [`# ${round.label} · ${round.roundName}: ${round.sessions} Claude Code session(s) at once`];
+  L.push(`model ${round.model} · effort ${round.effort} · ${round.routes} generated routes · wall ${fmtDur(round.wallMs)} · CPU avg ${r.cpuAvg ?? '-'}% (p90 ${r.cpuP90 ?? '-'}%, ≥90% for ${r.pctTimeCpuOver90 ?? '-'}% of the time) · min free RAM ${r.freeGBMin ?? '-'} of ${r.totalGB ?? '-'} GB${IS_WIN ? '' : ' (macOS counts cached memory as used)'} · ${r.cores ?? '-'} cores`);
+  L.push('```');
+  L.push(statTable('TOOL CALLS, all sessions (ms)', samples.tools));
+  L.push(statTable('BASH BY COMMAND CLASS, all sessions (ms)', samples.classes));
+  L.push(statTable('MODEL API REQUESTS (ms)', samples.api));
+  L.push(statTable('CLAUDE CODE GAPS (ms)', samples.gaps));
+  const w = [14, 10, 7, 8, 8, 10, 11];
+  L.push('PER SESSION');
+  L.push(row(['session', 'wall', 'tools', 'API req', 'cost $', 'rate-lim', 'committed'], w));
+  for (const x of sums) {
+    const t = x.totals;
+    L.push(row([x.runName.split('/').pop(), fmtDur(t.harnessWallMs), t.toolCalls, t.apiRequests, num(t.cost_usd) ? t.cost_usd.toFixed(2) : '-', t.rateLimitEvents, t.committed ? 'yes' : 'NO'], w));
+  }
+  L.push('```');
+  const summary = { label: round.label, roundName: round.roundName, sessions: round.sessions, resources: r, wallMs: round.wallMs, samples, md: L.join('\n') };
+  writeJSON(path.join(OUT, 'summary.json'), summary);
+  fs.writeFileSync(path.join(OUT, 'summary.md'), summary.md);
+  return summary;
+}
+
+function roundDirs(dir) {
+  try { return fs.readdirSync(dir).filter((d) => /^par-\d+-r\d+$/.test(d)); } catch { return []; }
+}
+// Pool every round with the same number of sessions: { N: { samples, resources[], rounds } }
+function pooledParallel(dir) {
+  const byN = {};
+  for (const d of roundDirs(dir)) {
+    const s = readJSON(path.join(dir, d, 'summary.json')); if (!s) continue;
+    const e = (byN[s.sessions] ||= { list: [], resources: [], rounds: 0 });
+    e.list.push(s.samples); e.resources.push(s.resources); e.rounds++;
+  }
+  for (const e of Object.values(byN)) { e.samples = mergeSamples(e.list); delete e.list; }
+  return byN;
+}
+
+// Rows = operation class, columns = sessions at once. Each cell: median ms (n).
+function scalingRows(par) {
+  const levels = Object.keys(par).map(Number).sort((a, b) => a - b);
+  const rows = [];
+  const add = (prefix, key) => {
+    const keys = new Set(); for (const n of levels) for (const k of Object.keys(par[n].samples[key] || {})) keys.add(k);
+    for (const k of [...keys].sort()) rows.push({ name: `${prefix}${k}`, cells: levels.map((n) => stats(par[n].samples[key]?.[k])) });
+  };
+  add('', 'tools'); add('bash: ', 'classes'); add('api: ', 'api'); add('gap: ', 'gaps');
+  return { levels, rows };
+}
+function scalingTable(title, par) {
+  const { levels, rows } = scalingRows(par);
+  if (!levels.length) return `${title}\n  (no parallel rounds yet)\n`;
+  const w = [Math.max(30, ...rows.map((r) => r.name.length)), ...levels.map(() => 16)];
+  const L = [title, row(['median ms (n)', ...levels.map((n) => `${n} at once`)], w)];
+  for (const r of rows) L.push(row([r.name, ...r.cells.map((c) => (c.n ? `${c.median} (${c.n})` : '-'))], w));
+  const res = levels.map((n) => par[n].resources[0] || {});
+  L.push(row(['CPU avg / p90 %', ...res.map((x) => `${x.cpuAvg ?? '-'} / ${x.cpuP90 ?? '-'}`)], w));
+  L.push(row(['min free RAM GB', ...res.map((x) => `${x.freeGBMin ?? '-'}`)], w));
+  return `${L.join('\n')}\n`;
 }
 
 // ---------------------------------------------------------------- pooled report + compare
@@ -750,8 +1076,12 @@ function pooled(dir) {
   const env = readJSON(path.join(dir, 'env.json'), {});
   const machineR = readJSON(path.join(dir, 'machine.json'));
   const runs = runDirs(dir).map((d) => readJSON(path.join(dir, d, 'summary.json'))).filter(Boolean);
-  const merge = (key) => { const out = {}; for (const r of runs) for (const [k, arr] of Object.entries(r.samples?.[key] || {})) (out[k] ||= []).push(...arr); return out; };
-  return { env, machine: machineR, runs, tools: merge('tools'), classes: merge('classes'), api: merge('api'), apiFirstBlock: merge('apiFirstBlock'), apiMsPerOutTok: merge('apiMsPerOutTok'), gaps: merge('gaps'), cal: merge('cal') };
+  // Calibration also counts the most recent `agent --quick` run (older quick runs are usually dry runs).
+  let quick = [];
+  try { quick = fs.readdirSync(dir).filter((d) => /^run-\d+-quick$/.test(d)).sort((x, y) => parseInt(x.slice(4), 10) - parseInt(y.slice(4), 10)); } catch { /* none */ }
+  const lastQuick = quick.length ? readJSON(path.join(dir, quick[quick.length - 1], 'summary.json')) : null;
+  const merge = (key, extra = []) => { const out = {}; for (const r of [...runs, ...extra]) for (const [k, arr] of Object.entries(r.samples?.[key] || {})) (out[k] ||= []).push(...arr); return out; };
+  return { env, machine: machineR, runs, tools: merge('tools'), classes: merge('classes'), api: merge('api'), apiFirstBlock: merge('apiFirstBlock'), apiMsPerOutTok: merge('apiMsPerOutTok'), gaps: merge('gaps'), cal: merge('cal', lastQuick ? [lastQuick] : []) };
 }
 function envLine(e) {
   if (!e?.platform) return '(no env.json: run preflight)';
@@ -768,11 +1098,15 @@ function machineTable(m) {
 function report() {
   let n = 0;
   for (const d of fs.existsSync(RESULTS) ? fs.readdirSync(RESULTS) : []) if (/^run-\d+/.test(d) && reportRun(path.join(RESULTS, d))) n++;
+  for (const d of roundDirs(RESULTS)) if (reportRound(path.join(RESULTS, d))) n++;
+  const par = pooledParallel(RESULTS);
   const p = pooled(RESULTS);
   const L = [`# Timing results: ${LABEL}`, envLine(p.env), '', '```', machineTable(p.machine), '```', ''];
   L.push(`## Agent runs pooled (${p.runs.length} full run${p.runs.length === 1 ? '' : 's'})`, '```');
   L.push(statTable('TOOL CALLS (ms)', p.tools), statTable('BASH BY COMMAND CLASS (ms)', p.classes), statTable('MODEL API REQUESTS (ms)', p.api), statTable('MODEL API first block (ms)', p.apiFirstBlock), statTable('MODEL API ms/output token', p.apiMsPerOutTok, 'ms/tok'), statTable('CLAUDE CODE GAPS (ms)', p.gaps));
   L.push('```');
+  L.push('', '## Parallel sessions: how each operation slows down as more agents work at once', '```', scalingTable('PARALLEL SCALING', par), '```');
+  for (const d of roundDirs(RESULTS)) { const rs = readJSON(path.join(RESULTS, d, 'summary.json')); if (rs) L.push('', rs.md); }
   for (const r of p.runs) L.push('', r.md);
   const md = L.join('\n');
   mkdirp(RESULTS);
@@ -807,7 +1141,8 @@ function compare() {
   for (const k of mk) mLines.push(row([k, mA[k]?.ok === false ? 'ERR' : mA[k]?.median, mB[k]?.ok === false ? 'ERR' : mB[k]?.median, ratio(mA[k]?.median, mB[k]?.median)], mw));
 
   // calibration op ids are stable across machines; group them by tool using the op list
-  const opsRef = readJSON(path.join(path.resolve(a), runDirs(path.resolve(a))[0] || '', 'cal-ops.json'), []);
+  const firstRun = fs.readdirSync(path.resolve(a)).find((d) => /^run-\d+/.test(d) && fs.existsSync(path.join(path.resolve(a), d, 'cal-ops.json')));
+  const opsRef = firstRun ? readJSON(path.join(path.resolve(a), firstRun, 'cal-ops.json'), []) : [];
   const calA = {}; const calB = {};
   for (const op of opsRef) { if (A.cal[op.id]) (calA[op.tool] ||= []).push(...A.cal[op.id]); if (B.cal[op.id]) (calB[op.tool] ||= []).push(...B.cal[op.id]); }
 
@@ -821,6 +1156,17 @@ function compare() {
   L.push(section('MODEL API: ms per output token', A.apiMsPerOutTok, B.apiMsPerOutTok));
   L.push(section('CLAUDE CODE GAPS between operations (ms)', A.gaps, B.gaps));
   L.push('```');
+  const pa = pooledParallel(path.resolve(a)); const pb = pooledParallel(path.resolve(b));
+  if (Object.keys(pa).length || Object.keys(pb).length) {
+    L.push('', '## Parallel sessions', '```');
+    L.push(scalingTable(`PARALLEL SCALING: ${na}`, pa), scalingTable(`PARALLEL SCALING: ${nb}`, pb));
+    const common = Object.keys(pa).filter((n) => pb[n]).map(Number).sort((x, y) => x - y);
+    for (const n of common) {
+      L.push(section(`${n} SESSIONS AT ONCE: bash by command class (ms)`, pa[n].samples.classes, pb[n].samples.classes));
+      L.push(section(`${n} SESSIONS AT ONCE: tool calls (ms)`, pa[n].samples.tools, pb[n].samples.tools));
+    }
+    L.push('```');
+  }
   const md = L.join('\n');
   const outFile = path.join(ROOT, 'results', `compare-${na}-vs-${nb}.md`);
   mkdirp(path.dirname(outFile)); fs.writeFileSync(outFile, md);
@@ -835,6 +1181,7 @@ async function main() {
     case 'preflight': await preflight(); return;
     case 'machine': await machine(); return;
     case 'agent': await agent(); return;
+    case 'parallel': await parallel(); return;
     case 'report': report(); return;
     case 'compare': compare(); return;
     case 'all': {
@@ -847,7 +1194,7 @@ async function main() {
       return;
     }
     default:
-      console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 16).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 17).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
   }
 }
 main().catch((e) => { console.error(e); process.exitCode = 1; });

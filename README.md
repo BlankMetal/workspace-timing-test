@@ -55,6 +55,26 @@ node bench.mjs agent --label workspace
 node bench.mjs report --label workspace
 ```
 
+## Parallel agents: how does each machine hold up as more agents work at once?
+
+The project will have several agents working tickets at the same time, so the kit can also run **N Claude Code sessions at once**. Each session gets:
+- **Its own ticket:** session *i* always gets ticket T*i* from `tickets.md`, so both machines do the same work. Tickets are features such as a directory, a product catalog with a cart, a blog with an RSS feed, a kanban board, a dashboard, forms, search and a calendar.
+- **Its own git worktree:** a separate copy of the same larger Next.js app, with 60 generated routes on top of the starter app so builds do real work.
+
+Each session runs `npm ci`, implements its ticket, then repeats build, type-check, lint and test until they all pass, and commits.
+
+```
+node bench.mjs parallel --levels 1,4,8 --label workspace
+```
+
+This runs three rounds, one after the other: 1 session, then 4 sessions at once, then 8 sessions at once. During each round the kit records the usual per-operation timing for every session, and samples **CPU and free RAM every 2 seconds**. `SUMMARY.md` gains a **PARALLEL SCALING** table showing each kind of operation (npm install, next build, tsc, lint, tests, git, file tools, model requests) at 1, 4 and 8 sessions at once. `compare` shows both machines side by side.
+
+Things to know:
+- **Cost:** the budget is capped at $10 per session by default (`--budget`), and 1 + 4 + 8 = 13 sessions per machine. `--model sonnet` costs less; use the same model on both machines.
+- **Run the parallel rounds on one machine at a time**, not both at once. Sixteen sessions on one Claude account at the same time can hit account rate limits, and that would cloud the model timings. Tool timings aren't affected by rate limits. Any rate-limit events are counted per session.
+- **Disk:** each worktree has its own `node_modules` (~0.5 GB), so 8 sessions need about 8 GB free.
+- Nothing else heavy should run on the machine during a round.
+
 ## Get the results back
 
 Bring back the whole `results/workspace` folder if you can. If file transfer is blocked, bring back `results/workspace/SUMMARY.md` instead (it's plain text, so even a screenshot works). Then, on the Mac:
@@ -83,8 +103,11 @@ Total wall time, turns and cost are reported as **context only**.
 --label <name>     results folder name (default: mac on macOS, workspace on Windows)
 --model <alias>    model for the agent run (default: opus); use the same on both machines
 --effort <level>   default: medium
---budget <usd>     spend cap for one agent run (default: 25)
+--budget <usd>     spend cap for one agent run (default: 25); for parallel, per session (default: 10)
 --quick            machine: 1 run per step. agent: calibration subagent only (~1 min)
+--levels 1,4,8     parallel: rounds to run (sessions at once)
+--routes <n>       parallel: generated routes in the shared app (default 60)
+--prep-only        parallel: build the app and worktrees, then stop (for checking setup)
 --skip-machine     with `all`: skip the baseline
 ```
 
