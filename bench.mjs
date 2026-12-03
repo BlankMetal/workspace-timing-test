@@ -9,11 +9,13 @@
 //   node bench.mjs parallel --levels 1,4,8  N Claude Code sessions at once, one ticket each (own git worktree)
 //   node bench.mjs report                   (re)build results/<label>/SUMMARY.md
 //   node bench.mjs compare results/mac results/workspace
+//   node bench.mjs checks                   security software that scans files + process start cost (~1 min)
 //
 // Common flags: --label <name> (default: mac / workspace / <platform>)
 //               --model <alias> (default opus)  --effort <level> (default medium)
 //               --budget <usd> (default 25; parallel: per session, default 10)
 //               --routes <n> (parallel: size of the generated app, default 60)  --run <n>  --skip-machine
+//               --shell powershell (parallel, Windows only: agents get Claude Code's PowerShell tool instead of Bash)
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -51,6 +53,7 @@ const REACT_URL = 'https://github.com/facebook/react.git';
 const MODEL = String(flags.model || 'opus');
 const EFFORT = String(flags.effort || 'medium');
 const BUDGET = String(flags.budget || '25');
+const SHELL_TOOL = String(flags.shell || 'bash').toLowerCase();
 const NEXT_ENV = { NEXT_TELEMETRY_DISABLED: '1' };
 const cna = (name) => `npx --yes create-next-app@${NEXT_VERSION} ${name} --yes --ts --eslint --tailwind --app --use-npm --disable-git --skip-install`;
 const CLONE = `git -c core.longpaths=true clone --quiet --depth 1 --branch ${REACT_TAG} ${REACT_URL} react`;
@@ -396,9 +399,21 @@ function renderTask({ RUN, APP, REACT, CAL, ops, quick }) {
 
 // ---------------------------------------------------------------- Claude launcher (shared by agent + parallel)
 function claudeTools() {
-  const tools = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'Agent'];
+  const tools = ['Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'WebFetch', 'Agent'];
+  if (SHELL_TOOL === 'powershell') return ['PowerShell', ...tools];
+  tools.unshift('Bash');
   if (IS_WIN && !findBash()) tools.push('PowerShell');
   return tools;
+}
+// The tools a finished session actually had, from the stream-json init event.
+function initTools(OUT) {
+  try {
+    for (const l of fs.readFileSync(path.join(OUT, 'stream.jsonl'), 'utf8').split('\n')) {
+      if (!l.includes('init')) continue;
+      try { const e = JSON.parse(JSON.parse(l).line); if (e.type === 'system' && e.subtype === 'init') return e.tools || []; } catch { /* skip */ }
+    }
+  } catch { /* no stream */ }
+  return null;
 }
 
 // One instrumented headless session: async PostToolUse/Subagent hooks append to OUT/hooks.jsonl, and every
@@ -427,6 +442,7 @@ function launchClaude({ cwd, OUT, prompt, budget }) {
     CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(3 * 3600 * 1000),
     BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1200000',
   };
+  if (tools.includes('PowerShell')) childEnv.CLAUDE_CODE_USE_POWERSHELL_TOOL = '1'; // still a preview tool: off unless asked for
   const bin = resolveClaude();
   const startedAt = Date.now();
   const child = bin.shell
@@ -471,6 +487,7 @@ function nextRunNumber() {
 }
 
 async function agent() {
+  if (SHELL_TOOL !== 'bash') { log('--shell works with parallel only: the agent run replays scripted Bash calls.'); process.exitCode = 1; return; }
   const quick = !!flags.quick;
   const runN = flags.run ? Number(flags.run) : nextRunNumber();
   const runName = `run-${runN}${quick ? '-quick' : ''}`;
@@ -665,7 +682,14 @@ function nextRoundNumber(n) {
   return r;
 }
 
+function shellToolOk() {
+  if (SHELL_TOOL !== 'bash' && SHELL_TOOL !== 'powershell') { log(`--shell must be bash or powershell, not "${SHELL_TOOL}"`); return false; }
+  if (SHELL_TOOL === 'powershell' && !IS_WIN) { log('--shell powershell is Windows only: Claude Code has no PowerShell tool on this platform.'); return false; }
+  return true;
+}
+
 async function parallel() {
+  if (!shellToolOk()) { process.exitCode = 1; return; }
   const levels = String(flags.levels || flags.sessions || '4').split(',').map((x) => Number(x.trim())).filter((n) => n > 0);
   for (const n of levels) await parallelRound(n);
   report();
@@ -703,7 +727,7 @@ async function parallelRound(N) {
   }
   if (flags['prep-only']) { log(`prep-only: base app and worktrees ready in ${fwd(ROUND)}`); rmrf(OUT); return; }
 
-  log(`parallel ${roundName}: launching ${N} Claude Code session(s) at once (model ${MODEL}, effort ${EFFORT}, budget $${budget} each). Progress every 30s.`);
+  log(`parallel ${roundName}: launching ${N} Claude Code session(s) at once (model ${MODEL}, effort ${EFFORT}, shell tool ${SHELL_TOOL === 'powershell' ? 'PowerShell' : 'Bash'}, budget $${budget} each). Progress every 30s.`);
   const sampler = startSampler(path.join(OUT, 'resources.jsonl'));
   const t0 = Date.now();
   const handles = sessions.map((s) => ({ s, finished: false, h: launchClaude({ cwd: s.dir, OUT: s.OUT, prompt: 'Read the file TASK.md in the current directory and follow it exactly.', budget }) }));
@@ -725,18 +749,129 @@ async function parallelRound(N) {
   sessions.forEach((s, k) => {
     const r = results[k];
     const head = sh(`git log -1 --format=%s ticket-${s.t.id.toLowerCase()}`, { cwd: BASE });
+    // Check which shell tool the session really had and used: an unknown or disabled tool would otherwise go unnoticed.
+    const had = initTools(s.OUT);
+    const used = {};
+    try {
+      for (const l of fs.readFileSync(path.join(s.OUT, 'hooks.jsonl'), 'utf8').split('\n')) {
+        if (!l) continue; try { const h = JSON.parse(l); if (String(h.ev).startsWith('PostToolUse') && (h.tool === 'Bash' || h.tool === 'PowerShell')) used[h.tool] = (used[h.tool] || 0) + 1; } catch { /* skip */ }
+      }
+    } catch { /* no hooks */ }
+    const wanted = SHELL_TOOL === 'powershell' ? 'PowerShell' : 'Bash';
+    log(`session ${s.i}: shell tool calls ${JSON.stringify(used)}${had ? '' : ' (no init event found)'}`);
+    if (had && !had.includes(wanted)) log(`WARNING session ${s.i}: Claude Code did not offer the ${wanted} tool (it offered: ${had.join(', ')}). This round does not measure ${wanted}.`);
     writeJSON(path.join(s.OUT, 'run.json'), {
       label: LABEL, runName: `${roundName}/s${s.i}-${s.t.id}`, quick: false, parallel: N, ticket: s.t.id, model: MODEL, effort: EFFORT, budget,
+      shellTool: wanted, shellCalls: used,
       tools: r.tools, startedAt: r.startedAt, endedAt: r.endedAt, wallMs: r.endedAt - r.startedAt, exitCode: r.exitCode,
       committed: head.code === 0 && head.out.trim().startsWith(`${s.t.id}:`),
     });
   });
   writeJSON(path.join(OUT, 'round.json'), {
-    label: LABEL, roundName, sessions: N, routes: ROUTES, model: MODEL, effort: EFFORT, budget, startedAt: t0, endedAt, wallMs: endedAt - t0,
+    label: LABEL, roundName, sessions: N, routes: ROUTES, model: MODEL, effort: EFFORT, shellTool: SHELL_TOOL, budget, startedAt: t0, endedAt, wallMs: endedAt - t0,
     prep: Object.fromEntries(Object.entries(prep).map(([k, v]) => [k, { ms: v.ms, code: v.code }])), resources,
   });
   const rs = reportRound(OUT);
   if (rs) console.log(`\n${rs.md}\n`);
+}
+
+// ---------------------------------------------------------------- checks: what slows file and process work
+// Windows' own file-system minifilters: anything else in `fltmc filters` was installed by other software.
+const WIN_BUILTIN_FILTERS = new Set(['bindflt', 'storqosflt', 'wcifs', 'cldflt', 'filecrypt', 'luafv', 'npsvctrig', 'wof', 'fileinfo',
+  'applockerfltr', 'bfs', 'ucpd', 'dedup', 'winsetupmon', 'iorate', 'fsdepends', 'prjflt', 'unionfs', 'wdfilter', 'mssecflt']);
+// Driver and service names of common security products (lowercase). [name, product, exact?]
+const SECURITY_NAMES = [
+  ['wdfilter', 'Microsoft Defender Antivirus (file filter)', true], ['windefend', 'Microsoft Defender Antivirus', true],
+  ['mssecflt', 'Microsoft Defender for Endpoint (EDR)', true], ['sense', 'Microsoft Defender for Endpoint (EDR)', true],
+  ['csagent', 'CrowdStrike Falcon', true], ['csfalconservice', 'CrowdStrike Falcon', true],
+  ['sentinel', 'SentinelOne', false], ['cylance', 'Cylance', false], ['cyprotectdrv', 'Cylance', true], ['cyoptics', 'Cylance', true],
+  ['carbonblack', 'Carbon Black', false], ['cbdefense', 'Carbon Black', true], ['cbk7', 'Carbon Black', true], ['parity', 'Carbon Black', true], ['repmgr', 'Carbon Black', true],
+  ['cyserver', 'Palo Alto Cortex XDR', true], ['cyverak', 'Palo Alto Cortex XDR', true], ['cyvrfsfd', 'Palo Alto Cortex XDR', true], ['tedrdrv', 'Palo Alto Cortex XDR', true],
+  ['mfe', 'Trellix / McAfee', false], ['masvc', 'Trellix / McAfee', true], ['xagt', 'Trellix / FireEye HX', true],
+  ['symefasi', 'Symantec Endpoint', true], ['symevnt', 'Symantec Endpoint', true], ['sepmasterservice', 'Symantec Endpoint', true], ['srtsp', 'Symantec Endpoint', true],
+  ['tmevtmgr', 'Trend Micro', true], ['tmumh', 'Trend Micro', true], ['tmxpflt', 'Trend Micro', true], ['ds_agent', 'Trend Micro Deep Security', true], ['ntrtscan', 'Trend Micro', true],
+  ['sophos', 'Sophos', false], ['savonaccess', 'Sophos', true],
+  ['ekrn', 'ESET', true], ['eamonm', 'ESET', true], ['ehdrv', 'ESET', true],
+  ['klif', 'Kaspersky', true], ['avp', 'Kaspersky', true],
+  ['bdsflt', 'Bitdefender', true], ['gzflt', 'Bitdefender', true], ['epsecurityservice', 'Bitdefender', true],
+  ['elastic-endpoint', 'Elastic Endpoint', false], ['elasticendpoint', 'Elastic Endpoint', true],
+  ['sysmondrv', 'Sysmon (event logging)', true], ['sysmon', 'Sysmon (event logging)', false],
+  ['ciscoamp', 'Cisco Secure Endpoint', true], ['immunetprotect', 'Cisco Secure Endpoint', true],
+  ['huntress', 'Huntress', false], ['ir_agent', 'Rapid7 Insight Agent', true], ['qualysagent', 'Qualys', true],
+  ['tanium', 'Tanium', false], ['wazuh', 'Wazuh', false], ['tenable', 'Tenable Nessus Agent', false],
+  ['dgservice', 'Digital Guardian (DLP)', true], ['dgmaster', 'Digital Guardian (DLP)', true],
+  ['zsaservice', 'Zscaler (network)', true], ['stagentsvc', 'Netskope (network)', true],
+];
+const securityProduct = (name) => {
+  const n = name.toLowerCase();
+  const hit = SECURITY_NAMES.find(([k, , exact]) => (exact ? n === k : n.startsWith(k)));
+  return hit ? hit[1] : null;
+};
+
+async function checks() {
+  mkdirp(RESULTS);
+  const out = { label: LABEL, platform: process.platform, at: new Date().toISOString(), security: null, spawn: {} };
+  console.log('');
+  if (IS_WIN) {
+    log('1/2 security software that scans files or process starts');
+    const sec = { fltmc: null, defender: null, found: [] };
+    const f = sh('fltmc filters', { timeoutMs: 30000 });
+    if (f.code === 0) {
+      const names = [];
+      let body = false;
+      for (const l of f.out.split(/\r?\n/)) {
+        if (/^-{3,}/.test(l.trim())) { body = true; continue; }
+        if (body && l.trim()) names.push(l.trim().split(/\s+/)[0]);
+      }
+      sec.fltmc = names.map((n) => ({ name: n, product: securityProduct(n), windowsBuiltIn: WIN_BUILTIN_FILTERS.has(n.toLowerCase()) }));
+    } else {
+      sec.fltmc = /denied|0x80070005|privilege/i.test(f.out) ? 'needs an administrator Command Prompt' : `failed: ${f.tail.slice(-200)}`;
+    }
+    const d = sh(`powershell -NoProfile -Command "try { $s = Get-MpComputerStatus; 'AMRunningMode=' + $s.AMRunningMode; 'RealTimeProtection=' + $s.RealTimeProtectionEnabled; 'OnAccessProtection=' + $s.OnAccessProtectionEnabled } catch { 'Get-MpComputerStatus unavailable' }"`, { timeoutMs: 30000 });
+    sec.defender = d.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    // Works without admin rights: running drivers and services, matched against known security products.
+    for (const [kind, q] of [['driver', 'sc query type= driver'], ['service', 'sc query type= service']]) {
+      const r = sh(q, { timeoutMs: 30000 });
+      for (const m of r.out.matchAll(/SERVICE_NAME:\s*(\S+)/g)) { const p = securityProduct(m[1]); if (p) sec.found.push({ name: m[1], kind, product: p }); }
+    }
+    out.security = sec;
+    console.log('\nSECURITY SOFTWARE');
+    if (Array.isArray(sec.fltmc)) {
+      console.log('  file-system filters (fltmc filters):');
+      for (const x of sec.fltmc) console.log(`    ${x.name.padEnd(22)} ${x.product || (x.windowsBuiltIn ? 'Windows built-in' : 'NOT a Windows built-in: look this one up')}`);
+    } else console.log(`  fltmc filters: ${sec.fltmc} (the list below works without it)`);
+    console.log(`  Defender: ${sec.defender.join(', ')}`);
+    const byProduct = {};
+    for (const x of sec.found) (byProduct[x.product] ||= []).push(`${x.name} ${x.kind}`);
+    console.log('  running security products (drivers and services):');
+    if (!Object.keys(byProduct).length) console.log('    none recognised');
+    for (const [p, list] of Object.entries(byProduct)) console.log(`    ${p}: ${list.join(', ')}`);
+  }
+
+  log(`${IS_WIN ? '2/2 ' : ''}process start cost: 20 runs each, after one warm-up`);
+  const bash = findBash();
+  const pwsh = whichCmd('pwsh');
+  const cands = [
+    IS_WIN ? ['native process: cmd /c exit', process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'exit']] : ['native process: /usr/bin/true', '/usr/bin/true', []],
+    ['node -e 0', process.execPath, ['-e', '0']],
+    [IS_WIN ? 'Git Bash: bash -c "echo hi"' : 'bash -c "echo hi"', bash, ['-c', 'echo hi']],
+    IS_WIN ? ['Windows PowerShell: powershell -Command exit', 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'exit']] : null,
+    ['PowerShell 7: pwsh -Command exit', pwsh, ['-NoProfile', '-NonInteractive', '-Command', 'exit']],
+  ].filter((c) => c && c[1]);
+  console.log('\nPROCESS START (ms)                              median     p90     min');
+  for (const [name, file, args] of cands) {
+    const runs = [];
+    try {
+      timed(() => spawnSync(file, args, { windowsHide: true }));
+      for (let i = 0; i < 20; i++) runs.push(timed(() => spawnSync(file, args, { windowsHide: true })));
+    } catch (e) { console.log(`  ${name.padEnd(44)} failed: ${e.message}`); out.spawn[name] = { error: e.message }; continue; }
+    const s = stats(runs);
+    out.spawn[name] = { ...s, min: Math.min(...runs), runs };
+    console.log(`  ${name.padEnd(44)} ${String(s.median).padStart(6)}  ${String(s.p90).padStart(6)}  ${String(Math.min(...runs)).padStart(6)}`);
+  }
+  writeJSON(path.join(RESULTS, 'checks.json'), out);
+  console.log('');
+  log(`saved ${fwd(path.join(RESULTS, 'checks.json'))}. Copy the text above back, or send that file.`);
 }
 
 // ---------------------------------------------------------------- hook (called by Claude Code)
@@ -773,18 +908,19 @@ function classify(cmd = '') {
   const c = cmd.toLowerCase();
   const rules = [
     ['create-next-app', /create-next-app/],
-    ['npm install / ci', /\b(npm|pnpm|yarn)\s+(install|i|ci|add)\b/],
-    ['next build', /next\s+build|npm\s+run\s+build/],
-    ['next dev / start', /next\s+(dev|start)|npm\s+run\s+(dev|start)/],
-    ['tests (vitest/jest)', /vitest|jest|npm\s+(run\s+)?test\b/],
+    ['npm install / ci', /\b(npm|pnpm|yarn)(\.cmd)?\s+(install|i|ci|add)\b/],
+    ['next build', /next\s+build|npm(\.cmd)?\s+run\s+build/],
+    ['next dev / start', /next\s+(dev|start)|npm(\.cmd)?\s+run\s+(dev|start)/],
+    ['tests (vitest/jest)', /vitest|jest|npm(\.cmd)?\s+(run\s+)?test\b/],
     ['tsc', /\btsc\b/],
-    ['eslint / lint', /eslint|npm\s+run\s+lint|next\s+lint/],
-    ['git', /(^|&&|;|\||\()\s*git\s/],
+    ['eslint / lint', /eslint|npm(\.cmd)?\s+run\s+lint|next\s+lint/],
+    ['git', /(^|&&|;|\||\()\s*git(\.exe)?\s/],
     ['npm/npx other', /\b(npx|npm)\b/],
-    ['node script', /(^|&&|;|\()\s*node\s/],
-    ['curl / http', /\b(curl|wget)\b/],
-    ['search / list (grep, find, ls, cat, wc)', /(^|&&|;|\||\()\s*(grep|rg|find|ls|cat|head|tail|wc|tree|du|sed|awk)\b/],
-    ['shell misc (echo, mkdir, cp, mv, rm, cd)', /(^|&&|;|\()\s*(echo|mkdir|cp|mv|rm|touch|cd|pwd|printf)\b/],
+    ['node script', /(^|&&|;|\()\s*node(\.exe)?\s/],
+    ['curl / http', /\b(curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm)\b/],
+    // Bash and PowerShell spellings, so the PowerShell tool's calls land in the same classes.
+    ['search / list (grep, find, ls, cat, wc)', /(^|&&|;|\||\()\s*(grep|rg|find|ls|cat|head|tail|wc|tree|du|sed|awk|dir|gci|get-childitem|select-string|sls|get-content|gc|measure-object|test-path)\b/],
+    ['shell misc (echo, mkdir, cp, mv, rm, cd)', /(^|&&|;|\()\s*(echo|mkdir|cp|mv|rm|touch|cd|pwd|printf|new-item|ni|remove-item|ri|copy-item|move-item|set-location|sl|write-output|write-host|get-location)\b/],
   ];
   for (const [k, re] of rules) if (re.test(c)) return k;
   return 'other';
@@ -1184,6 +1320,7 @@ async function main() {
     case 'parallel': await parallel(); return;
     case 'report': report(); return;
     case 'compare': compare(); return;
+    case 'checks': await checks(); return;
     case 'all': {
       const ok = await preflight();
       if (!ok) { process.exitCode = 1; return; }
@@ -1194,7 +1331,7 @@ async function main() {
       return;
     }
     default:
-      console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 17).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      { const lines = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1); console.log(lines.slice(0, lines.findIndex((l) => !l.startsWith('//'))).map((l) => l.replace(/^\/\/ ?/, '')).join('\n')); }
   }
 }
 main().catch((e) => { console.error(e); process.exitCode = 1; });

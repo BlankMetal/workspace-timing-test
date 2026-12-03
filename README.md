@@ -75,6 +75,20 @@ Things to know:
 - **Disk:** each worktree has its own `node_modules` (~0.5 GB), so 8 sessions need about 8 GB free.
 - Nothing else heavy should run on the machine during a round.
 
+## Follow-up checks: why is the WorkSpace slow?
+
+```
+node bench.mjs checks
+```
+Takes about a minute and needs no AI. On Windows it lists file-system filter drivers (`fltmc filters`, which needs an administrator Command Prompt) and any known security products running (works without admin), and shows Defender's mode. On every machine it times bare process starts: a native process, `node`, Git Bash and PowerShell. If a native process is as slow to start as Git Bash, the shell isn't the problem.
+
+```
+node bench.mjs parallel --levels 1 --label ws-bash
+node bench.mjs parallel --levels 1 --shell powershell --label ws-powershell
+node bench.mjs compare results/ws-bash results/ws-powershell
+```
+Runs ticket T1 twice, once with Claude Code's Bash tool (Git Bash) and once with its PowerShell tool instead (Windows only, ~6 minutes each). The kit turns the PowerShell tool on with `CLAUDE_CODE_USE_POWERSHELL_TOOL=1` and warns if a session didn't get it.
+
 ## Get the results back
 
 Bring back the whole `results/workspace` folder if you can. If file transfer is blocked, bring back `results/workspace/SUMMARY.md` instead (it's plain text, so even a screenshot works). Then, on the Mac:
@@ -113,4 +127,4 @@ Total wall time, turns and cost are reported as **context only**.
 
 ## Privacy
 
-Results contain timings, tool names, the shell commands the agent ran and file paths inside this folder. They contain no source code, prompts or keys. `preflight` records only *whether* auth and proxy variables are set, never their values. Everything the kit creates lives in `work/` and `results/`, both git-ignored. Delete the folder when you're done.
+Results contain timings, tool names, the shell commands the agent ran, file paths (which include your username), the machine's hardware details and, from `checks`, the security software it found. Each run's `stream.jsonl` is the agent's raw output, so it also holds the code the agents wrote for the throwaway test app and the files they read. The results hold no keys, and nothing from outside this folder. `preflight` records only *whether* auth and proxy variables are set, never their values. Don't commit results to a public repo. Everything the kit creates lives in `work/` and `results/`, both git-ignored. Delete the folder when you're done.
