@@ -34,11 +34,11 @@ node bench.mjs all --label mac
 
 **WorkSpace (Command Prompt):**
 ```bat
-git clone https://github.com/BlankMetal/workspace-timing-test.git D:\wsbench
-cd /d D:\wsbench
+git clone https://github.com/BlankMetal/workspace-timing-test.git D:\src\wsbench
+cd /d D:\src\wsbench
 node bench.mjs all --label workspace
 ```
-On WorkSpaces your home folder is on the D: drive (the user volume), which is where you'd normally work, so use `D:\wsbench`. If you can't `git clone`, use **Code → Download ZIP** on GitHub and unzip it there. Keep the path short: Windows has path-length limits, and `node_modules` goes deep.
+Put the kit where you'd actually keep code. On WorkSpaces that's the D: drive (the user volume), and if IT has excluded a development folder from security scanning, such as `D:\src`, put it inside that folder. The kit does its work inside its own folder, so it measures the folder it's in. The agents use npm's normal cache, as they would on a real project. If you can't `git clone`, use **Code → Download ZIP** on GitHub and unzip it there. Keep the path short: Windows has path-length limits, and `node_modules` goes deep.
 
 `all` runs these steps in order:
 
@@ -80,7 +80,9 @@ Things to know:
 ```
 node bench.mjs checks
 ```
-Takes about a minute and needs no AI. On Windows it lists file-system filter drivers (`fltmc filters`, which needs an administrator Command Prompt) and any known security products running (works without admin), and shows Defender's mode. On every machine it times bare process starts: a native process, `node`, Git Bash and PowerShell. If a native process is as slow to start as Git Bash, the shell isn't the problem.
+Takes about a minute and needs no AI. On Windows it lists file-system filter drivers (`fltmc filters`, which needs an administrator Command Prompt) and any known security products running (works without admin), and shows Defender's mode. On every machine it:
+- times bare process starts: a native process, `node`, Git Bash and PowerShell. If a native process is as slow to start as Git Bash, the shell isn't the problem.
+- writes, reads, checks and deletes 1,000 small files, in the kit's folder and in the system temp folder. If the kit's folder is excluded from scanning and temp isn't, the kit's folder should be clearly faster. If the two match, the exclusion isn't working (or isn't needed).
 
 ```
 node bench.mjs parallel --levels 1 --label ws-bash
@@ -88,6 +90,17 @@ node bench.mjs parallel --levels 1 --shell powershell --label ws-powershell
 node bench.mjs compare results/ws-bash results/ws-powershell
 ```
 Runs ticket T1 twice, once with Claude Code's Bash tool (Git Bash) and once with its PowerShell tool instead (Windows only, ~6 minutes each). The kit turns the PowerShell tool on with `CLAUDE_CODE_USE_POWERSHELL_TOOL=1` and warns if a session didn't get it.
+
+## Rerunning after a change
+
+After any change to the machine (a scan exclusion, a bigger bundle, a different OS), run the same commands with a new label, then compare before and after:
+```
+node bench.mjs checks --label workspace-2
+node bench.mjs all --label workspace-2
+node bench.mjs parallel --levels 1,4,8 --label workspace-2
+node bench.mjs compare results/workspace results/workspace-2
+```
+If you moved the kit to a new folder, copy the old `results` folder across first so `compare` can find it. Check `claude --version` too: if it changed since the first run, Claude Code's own steps may differ a little, but npm, builds and file speed won't.
 
 ## Get the results back
 

@@ -9,7 +9,7 @@
 //   node bench.mjs parallel --levels 1,4,8  N Claude Code sessions at once, one ticket each (own git worktree)
 //   node bench.mjs report                   (re)build results/<label>/SUMMARY.md
 //   node bench.mjs compare results/mac results/workspace
-//   node bench.mjs checks                   security software that scans files + process start cost (~1 min)
+//   node bench.mjs checks                   security software, process start cost, small-file speed in the kit vs temp folder (~1 min)
 //
 // Common flags: --label <name> (default: mac / workspace / <platform>)
 //               --model <alias> (default opus)  --effort <level> (default medium)
@@ -808,12 +808,33 @@ const securityProduct = (name) => {
   return hit ? hit[1] : null;
 };
 
+// Write, read, stat and delete N small files in dir: the pattern npm installs, git and builds produce.
+// Returns ms per phase for all N files.
+function fileChurn(dir, n = 1000) {
+  rmrf(dir);
+  const sub = 10;
+  for (let d = 0; d < sub; d++) mkdirp(path.join(dir, String(d)));
+  const files = Array.from({ length: n }, (_, i) => path.join(dir, String(i % sub), `f${i}.js`));
+  const buf = Buffer.alloc(4096, 'x');
+  const t = {};
+  t.write = timed(() => { for (const f of files) fs.writeFileSync(f, buf); });
+  t.read = timed(() => { for (const f of files) fs.readFileSync(f); });
+  t.stat = timed(() => { for (const f of files) fs.statSync(f); });
+  t.delete = timed(() => { for (const f of files) fs.unlinkSync(f); });
+  rmrf(dir);
+  return t;
+}
+
 async function checks() {
   mkdirp(RESULTS);
-  const out = { label: LABEL, platform: process.platform, at: new Date().toISOString(), security: null, spawn: {} };
+  const out = { label: LABEL, platform: process.platform, at: new Date().toISOString(), kitFolder: fwd(ROOT), security: null, spawn: {}, files: {} };
+  const steps = IS_WIN ? 3 : 2;
+  let stepNo = 0;
+  const stepLog = (s) => log(`${++stepNo}/${steps} ${s}`);
   console.log('');
+  log(`kit folder: ${fwd(ROOT)}`);
   if (IS_WIN) {
-    log('1/2 security software that scans files or process starts');
+    stepLog('security software that scans files or process starts');
     const sec = { fltmc: null, defender: null, found: [] };
     const f = sh('fltmc filters', { timeoutMs: 30000 });
     if (f.code === 0) {
@@ -848,7 +869,7 @@ async function checks() {
     for (const [p, list] of Object.entries(byProduct)) console.log(`    ${p}: ${list.join(', ')}`);
   }
 
-  log(`${IS_WIN ? '2/2 ' : ''}process start cost: 20 runs each, after one warm-up`);
+  stepLog('process start cost: 20 runs each, after one warm-up');
   const bash = findBash();
   const pwsh = whichCmd('pwsh');
   const cands = [
@@ -869,6 +890,20 @@ async function checks() {
     out.spawn[name] = { ...s, min: Math.min(...runs), runs };
     console.log(`  ${name.padEnd(44)} ${String(s.median).padStart(6)}  ${String(s.p90).padStart(6)}  ${String(Math.min(...runs)).padStart(6)}`);
   }
+
+  // The kit folder vs the system temp folder. If security software skips the kit folder
+  // (a scan exclusion) and still scans temp, the kit folder is clearly faster here.
+  stepLog('small files: 1,000 files of 4 KB, in the kit folder and in the temp folder, 3 runs each');
+  const places = [['kit folder', path.join(WORK, 'files-check')], ['temp folder', path.join(os.tmpdir(), 'wsbench-files-check')]];
+  console.log('\nSMALL FILES (ms for 1,000 files, median of 3)   write    read    stat  delete');
+  for (const [name, dir] of places) {
+    const runs = [];
+    try { for (let i = 0; i < 3; i++) runs.push(fileChurn(dir)); } catch (e) { console.log(`  ${name.padEnd(44)} failed: ${e.message}`); out.files[name] = { dir: fwd(dir), error: e.message }; continue; }
+    const m = Object.fromEntries(['write', 'read', 'stat', 'delete'].map((k) => [k, median(runs.map((r) => r[k]))]));
+    out.files[name] = { dir: fwd(path.dirname(dir)), ...m, runs };
+    console.log(`  ${name.padEnd(44)} ${['write', 'read', 'stat', 'delete'].map((k) => String(m[k]).padStart(6)).join('  ')}`);
+  }
+  for (const [name, dir] of places) console.log(`  ${name}: ${fwd(path.dirname(dir))}`);
   writeJSON(path.join(RESULTS, 'checks.json'), out);
   console.log('');
   log(`saved ${fwd(path.join(RESULTS, 'checks.json'))}. Copy the text above back, or send that file.`);
